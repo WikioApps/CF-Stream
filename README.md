@@ -1,4 +1,4 @@
-# CF-Stream
+# CF-Stream tg
 
 A Telegram bot and Cloudflare Worker for playing or downloading individual files from remote ZIP, 7z, RAR and TAR archives. The source host must support HTTP byte ranges. Files inside the archive must be stored without compression or encryption to be served.
 
