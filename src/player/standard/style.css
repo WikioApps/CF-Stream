@@ -1,0 +1,133 @@
+:root {
+  color-scheme: light dark;
+  --plyr-color-main: #3b82f6;
+}
+body {
+  font-family: system-ui, sans-serif;
+  max-width: 900px;
+  margin: 0 auto;
+  padding: 12px;
+}
+.plyr {
+  border-radius: 8px;
+  overflow: hidden;
+}
+.plyr .plyr__video-wrapper video {
+  object-fit: var(--fit, contain) !important;
+}
+button,
+select {
+  margin: 4px 4px 4px 0;
+  padding: 8px 12px;
+  border-radius: 6px;
+  border: 1px solid #888;
+  cursor: pointer;
+  font-size: 14px;
+}
+button.active {
+  background: #3b82f6;
+  color: #fff;
+  border-color: #3b82f6;
+}
+#status {
+  margin: 10px 0;
+}
+.bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  margin: 8px 0;
+}
+#copy,
+#dl {
+  display: none;
+}
+a.btn {
+  margin: 4px 4px 4px 0;
+  padding: 8px 12px;
+  border-radius: 6px;
+  border: 1px solid #888;
+  font-size: 14px;
+  text-decoration: none;
+  color: inherit;
+}
+.row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.row .name {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.row span.name {
+  padding: 8px 12px;
+  font-size: 14px;
+}
+.row small {
+  opacity: 0.7;
+  white-space: nowrap;
+}
+#subs {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 56px;
+  text-align: center;
+  padding: 0 5%;
+  pointer-events: none;
+  z-index: 5;
+  display: none;
+}
+#subs span {
+  display: inline-block;
+  color: #fff;
+  font-size: 1.25rem;
+  line-height: 1.4;
+  white-space: pre-line;
+  text-shadow:
+    -1px -1px 0 #000,
+    1px -1px 0 #000,
+    -1px 1px 0 #000,
+    1px 1px 0 #000,
+    0 2px 6px rgba(0, 0, 0, 0.9);
+}
+.plyr--hide-controls #subs {
+  bottom: 20px;
+}
+@media (max-width: 600px) {
+  #subs span {
+    font-size: 1rem;
+  }
+}
+.hint {
+  font-size: 13px;
+  opacity: 0.75;
+  margin: 6px 0;
+}
+.hud {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  background: rgba(15, 15, 15, 0.78);
+  color: #fff;
+  padding: 10px 16px;
+  border-radius: 999px;
+  font-weight: 600;
+  z-index: 6;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.15s;
+}
+.hud.show {
+  opacity: 1;
+}
+.hud.l {
+  left: 12%;
+}
+.hud.r {
+  right: 12%;
+}

@@ -1,0 +1,43 @@
+:root {
+  color-scheme: dark;
+}
+body {
+  font-family: system-ui, sans-serif;
+  margin: 0;
+  padding: 12px;
+  background: #111;
+  color: #eee;
+}
+a {
+  color: #8ab4ff;
+}
+.top {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: center;
+  max-width: 1200px;
+  margin: 0 auto 10px;
+}
+#name {
+  overflow-wrap: anywhere;
+  opacity: 0.85;
+}
+#wrap {
+  max-width: 1200px;
+  margin: 0 auto;
+}
+movi-player {
+  display: block;
+  width: 100%;
+  aspect-ratio: 16/9;
+  max-height: 85vh;
+  background: #000;
+  border-radius: 8px;
+  overflow: hidden;
+}
+#msg {
+  max-width: 1200px;
+  margin: 10px auto;
+  min-height: 1.4em;
+}

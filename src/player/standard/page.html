@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Archive Video Player</title>
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/plyr@3.7.8/dist/plyr.css" />
+    <style>
+      /* @inline styles */
+    </style>
+  </head>
+  <body>
+    <h3>Archive Video Player</h3>
+    <video id="v" playsinline controls></video>
+    <p id="status">Loading video list...</p>
+    <div class="bar">
+      <label>
+        Aspect:
+        <select id="aspect">
+          <option value="contain">Fit</option>
+          <option value="fill">Stretch</option>
+          <option value="cover">Zoom / Crop</option>
+        </select>
+      </label>
+      <button id="copy">Copy stream link</button>
+      <a id="dl" class="btn" download>Download</a>
+      <button id="copydl" style="display:none">Copy download link</button>
+      <a id="ext" class="btn" style="display:none"></a>
+      <a id="movi" class="btn" style="display:none">Browser player 2</a>
+    </div>
+    <div class="bar">
+      <button id="subbtn">Upload subtitle</button>
+      <button id="suboff">Subtitles off</button>
+      <button id="subm">Subs earlier</button>
+      <span id="subval">0.0s</span>
+      <button id="subp">Subs later</button>
+    </div>
+    <p class="hint">
+      No sound, or the subtitles inside the file do not show? Use <b>Browser player 2</b> (plays
+      more audio formats and embedded subtitles) or open the stream in VLC / mpv.
+    </p>
+    <input type="file" id="subfile" accept=".srt,.vtt,.ass,.ssa" style="display:none" />
+    <div id="list"></div>
+    <script src="https://cdn.jsdelivr.net/npm/plyr@3.7.8/dist/plyr.min.js"></script>
+    <script>
+      /* @inline script */
+    </script>
+  </body>
+</html>
