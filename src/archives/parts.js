@@ -1,4 +1,4 @@
-import { rangeFetch } from '../streaming/ranges.js';
+import { rangeFetch, readBytes } from '../origin.js';
 
 export function nameFromUrl(link) {
   try {
@@ -34,76 +34,64 @@ const byNumber = (links, nums) =>
     .sort((a, b) => a[1] - b[1])
     .map((x) => x[0]);
 
-async function probePart(url) {
-  try {
-    const h = await rangeFetch(url, 0, 3);
-    const head = new Uint8Array(await h.arrayBuffer());
-    const size = Number((h.headers.get('Content-Range') || '').split('/')[1]);
-    const cd = h.headers.get('Content-Disposition') || '';
-    const m =
-      /filename\*\s*=\s*UTF-8''([^;]+)/i.exec(cd) || /filename\s*=\s*"?([^";]+)"?/i.exec(cd);
-    let cdName = '';
-    if (m) {
-      try {
-        cdName = decodeURIComponent(m[1]);
-      } catch {
-        cdName = m[1];
-      }
+export function originName(sample, link) {
+  const m =
+    /filename\*\s*=\s*UTF-8''([^;]+)/i.exec(sample.disposition) ||
+    /filename\s*=\s*"([^"]+)"/i.exec(sample.disposition) ||
+    /filename\s*=\s*([^;]+)/i.exec(sample.disposition);
+  if (m) {
+    try {
+      return decodeURIComponent(m[1].trim());
+    } catch {
+      return m[1].trim();
     }
-
-    const hasStart =
-      head[0] === 0x50 &&
-      head[1] === 0x4b &&
-      ((head[2] === 3 && head[3] === 4) ||
-        (head[2] === 7 && head[3] === 8) ||
-        (head[2] === 0x30 && head[3] === 0x30));
-
-    const sig = String.fromCharCode(...head.subarray(0, 4));
-    const otherStart = sig === 'Rar!' || sig === '7z\xbc\xaf';
-
-    let hasEnd = false;
-    if (size > 21) {
-      const tail = new Uint8Array(
-        await (await rangeFetch(url, Math.max(0, size - 65557), size - 1)).arrayBuffer(),
-      );
-      for (let i = tail.length - 22; i >= 0; i--) {
-        if (tail[i] === 0x50 && tail[i + 1] === 0x4b && tail[i + 2] === 5 && tail[i + 3] === 6) {
-          const commentLen = tail[i + 20] | (tail[i + 21] << 8);
-          if (i + 22 + commentLen === tail.length) {
-            hasEnd = true;
-            break;
-          }
-        }
-      }
-    }
-    return { cdName, hasStart: hasStart || otherStart, hasEnd };
-  } catch (e) {
-    return { cdName: '', hasStart: false, hasEnd: false };
   }
+  return nameFromUrl(link);
 }
-
-export async function orderParts(links) {
+export async function orderParts(links, samples) {
   if (links.length < 2) return links;
-  const names = links.map(nameFromUrl);
-  let nums = names.map(partNumber);
+  const labels = links.map((url) => originName(samples.get(url), url));
+  const nums = links.map((url, i) => partNumber(nameFromUrl(url)) ?? partNumber(labels[i]));
   if (numbersUsable(nums)) return byNumber(links, nums);
-
-  const info = await Promise.all(links.map(probePart));
-  nums = links.map((l, i) => {
-    const n = partNumber(names[i]);
-    return n !== null ? n : partNumber(info[i].cdName);
+  const starts = links.map((url) => {
+    const h = samples.get(url).head;
+    return (
+      (h[0] === 0x50 && h[1] === 0x4b) ||
+      (h[0] === 0x37 && h[1] === 0x7a) ||
+      String.fromCharCode(...h.subarray(0, 4)) === 'Rar!'
+    );
   });
-  if (numbersUsable(nums)) return byNumber(links, nums);
-
-  const label = (i) => info[i].cdName || names[i];
-  const rank = (i) => (info[i].hasEnd ? 2 : info[i].hasStart ? 0 : 1);
+  const looksZip = links.some(
+    (url) => samples.get(url).head[0] === 0x50 && samples.get(url).head[1] === 0x4b,
+  );
+  const ends = looksZip
+    ? await Promise.all(
+        links.map(async (url) => {
+          const { size, head } = samples.get(url),
+            len = Math.min(size, 65557);
+          const bytes =
+            size <= head.length
+              ? head
+              : await readBytes(await rangeFetch(url, size - len, size - 1), len);
+          for (let i = bytes.length - 22; i >= 0; i--)
+            if (
+              bytes[i] === 80 &&
+              bytes[i + 1] === 75 &&
+              bytes[i + 2] === 5 &&
+              bytes[i + 3] === 6 &&
+              i + 22 + bytes[i + 20] + 256 * bytes[i + 21] === bytes.length
+            )
+              return true;
+          return false;
+        }),
+      )
+    : [];
+  const rank = (i) => (ends[i] ? 2 : starts[i] ? 0 : 1);
   return links
-    .map((l, i) => i)
+    .map((url, i) => i)
     .sort(
       (a, b) =>
-        rank(a) - rank(b) ||
-        label(a).localeCompare(label(b), undefined, { numeric: true }) ||
-        a - b,
+        rank(a) - rank(b) || labels[a].localeCompare(labels[b], undefined, { numeric: true }) || a - b,
     )
     .map((i) => links[i]);
 }

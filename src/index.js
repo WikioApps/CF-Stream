@@ -1,91 +1,168 @@
-import { canServe } from './archives/entries.js';
-import { buildIndex } from './archives/index.js';
-import { verify } from './auth/signatures.js';
-import { baseName, contentDisposition } from './http/file-links.js';
-import { MOVI_PAGE, PAGE } from './player/pages.js';
-import { serveFile } from './streaming/serve-file.js';
-import { canStream } from './telegram/access.js';
-import { handleTelegram } from './telegram/webhook.js';
+import { ArchiveRoom } from './catalog.js';
+import { BotDesk, checkTicket } from './access.js';
+import { desk, room, release } from './config.js';
+import { webhook } from './telegram.js';
+import { botName } from './bot-api.js';
+import { serve, playlist } from './media.js';
+import { Problem, publicIssue } from './util.js';
+import { home, library, errorPage, mark } from './web/pages.js';
+import { demoFile, demoList, poster } from './web/demo.js';
+import styles from './web/style.css?raw';
+import browser from './web/browser.js?raw';
 
+export { ArchiveRoom, BotDesk };
+const privateHeaders = {
+  'Cache-Control': 'private, no-store',
+  'Referrer-Policy': 'no-referrer',
+  'X-Content-Type-Options': 'nosniff',
+};
+const pageHeaders = {
+  ...privateHeaders,
+  'Content-Type': 'text/html; charset=utf-8',
+  'Content-Security-Policy':
+    "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' blob: data:; media-src 'self' blob: data:; worker-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+};
+const page = (req, html, status = 200, publicPage = false) =>
+  new Response(req.method === 'HEAD' ? null : html, {
+    status,
+    headers: publicPage
+      ? { ...pageHeaders, 'Cache-Control': 'public, max-age=120, stale-while-revalidate=600' }
+      : pageHeaders,
+  });
+const json = (req, data, status = 200) =>
+  new Response(req.method === 'HEAD' ? null : JSON.stringify(data), {
+    status,
+    headers: { ...privateHeaders, 'Content-Type': 'application/json; charset=utf-8' },
+  });
+const plans = new Map();
+function fromResult(data) {
+  if (data?.error) throw new Problem(data.status || 503, data.error);
+  return data;
+}
+async function route(req, env, ctx, url) {
+  const path = url.pathname,
+    p = url.searchParams;
+  if (path === '/telegram' && req.method === 'POST') return webhook(req, env, ctx);
+  if (!['HEAD', 'GET'].includes(req.method) || path === '/telegram')
+    return new Response(null, {
+      status: 405,
+      headers: { Allow: path === '/telegram' ? 'POST' : 'GET, HEAD' },
+    });
+  if (path === '/' && !p.has('sig') && !p.has('p') && !p.has('k')) return page(req, home, 200, true);
+  if (path === '/connect') {
+    let username;
+    try {
+      username = await botName(env);
+    } catch {
+      throw new Problem(503, 'The Telegram connection is being set up. Please try again shortly.');
+    }
+    if (!/^[a-z\d_]{5,32}$/i.test(username || ''))
+      throw new Problem(503, 'The Telegram bot is temporarily unavailable.');
+    return new Response(null, {
+      status: 302,
+      headers: { Location: 'https://t.me/' + username, ...privateHeaders },
+    });
+  }
+  const assets = {
+    '/assets/style.css': ['text/css; charset=utf-8', styles],
+    '/assets/browser.js': ['application/javascript; charset=utf-8', browser],
+    '/assets/mark.svg': ['image/svg+xml', mark],
+  };
+  if (Object.hasOwn(assets, path) || path === '/assets/ridge.webp') {
+    const [type, body] = assets[path] || ['image/webp', poster()];
+    return new Response(req.method === 'HEAD' ? null : body, {
+      headers: {
+        'Content-Type': type,
+        'Cache-Control': 'public, max-age=300',
+        'X-Content-Type-Options': 'nosniff',
+      },
+    });
+  }
+  const demo = path === '/demo' || path.startsWith('/demo/'),
+    action = demo ? path.slice(5) || '/archive' : path;
+  const isPage = ['/', '/archive', '/movi'].includes(action),
+    fileAction =
+      action === '/video' || action.startsWith('/download/') || action.startsWith('/playlist/');
+  if (!isPage && action !== '/list' && !fileAction)
+    throw new Problem(
+      404,
+      'This page does not exist. You can return home or open a new archive from Telegram.',
+    );
+  let stub;
+  if (!demo) {
+    await checkTicket(env, p, desk(env));
+    stub = room(env, p.get('v'), p.get('k'));
+  }
+  if (isPage) return page(req, library(demo), 200, demo);
+  const offset = Number(p.get('offset') || 0),
+    search = (p.get('search') || '').slice(0, 180);
+  if (action === '/list') {
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset > 8000)
+      throw new Problem(400, 'This page number is invalid.');
+    return json(req, demo ? demoList(search) : fromResult(await stub.page(offset, search)));
+  }
+  const name = p.get('file') || '';
+  if (!name || name.length > 4096) throw new Problem(400, 'Choose a file from the archive list.');
+  const key = JSON.stringify([release(env), p.get('k'), p.get('v'), name]);
+  const cached = plans.get(key);
+  const asset = demo
+    ? demoFile(name)
+    : cached && cached.until > Date.now()
+      ? cached.asset
+      : fromResult(await stub.locate(name));
+  if (!asset) throw new Problem(404, 'This file could not be found in the archive.');
+  if (!demo && cached?.asset !== asset) {
+    if (plans.size >= 96) plans.delete(plans.keys().next().value);
+    plans.set(key, { asset, until: Date.now() + 120000 });
+  }
+  if (action.startsWith('/playlist/')) return playlist(req, url, name);
+  try {
+    return await serve(req, name, asset, action.startsWith('/download/'), ctx);
+  } catch (e) {
+    if (e.status === 409 && stub) {
+      plans.delete(key);
+      await stub.invalidate(asset.stamp);
+    }
+    throw e;
+  }
+}
 export default {
   async fetch(req, env, ctx) {
     const url = new URL(req.url);
     try {
-      if (url.pathname === '/telegram' && req.method === 'POST')
-        return await handleTelegram(req, env, url, ctx);
-      if (req.method !== 'GET' && req.method !== 'HEAD')
-        return new Response('Method not allowed', { status: 405 });
-      if (url.pathname === '/') {
-        return new Response(PAGE, {
-          headers: {
-            'Content-Type': 'text/html; charset=utf-8',
-            'Cache-Control': 'public, max-age=300',
-            'Referrer-Policy': 'no-referrer',
-          },
+      return await route(req, env, ctx, url);
+    } catch (error) {
+      const issue = publicIssue(error);
+      if (issue.status >= 500)
+        console.warn('request_failed', {
+          route: url.pathname.split('/').slice(0, 2).join('/'),
+          status: issue.status,
         });
-      }
-      if (url.pathname === '/movi') {
-        return new Response(MOVI_PAGE, {
-          headers: {
-            'Content-Type': 'text/html; charset=utf-8',
-            'Cache-Control': 'public, max-age=300',
-            'Referrer-Policy': 'no-referrer',
-          },
-        });
-      }
-      const download = url.pathname.startsWith('/download/');
-      const playlist = url.pathname.startsWith('/playlist/');
-      if (!download && !playlist && url.pathname !== '/list' && url.pathname !== '/video')
-        return new Response('Not found', { status: 404 });
-
-      const parts = url.searchParams.getAll('p');
-      const exp = url.searchParams.get('exp') || '';
-      const sig = url.searchParams.get('sig') || '';
-      if (!parts.length || parts.length > 10) return new Response('Invalid link', { status: 400 });
-      if (!(Number(exp) > Date.now() / 1000))
-        return new Response('This link has expired. Send your links to the bot again.', {
-          status: 403,
-        });
-      const uid = url.searchParams.get('u') || '';
-      if (!/^\d{1,20}$/.test(uid)) return new Response('Invalid link', { status: 400 });
-      if (!(await verify(env, parts, exp, uid, sig)))
-        return new Response('Invalid link', { status: 403 });
-      if (!(await canStream(env, uid)))
-        return new Response('Access removed. Ask the owner.', { status: 403 });
-
-      const index = await buildIndex(parts, ctx);
-
-      if (url.pathname === '/list') {
-        const files = [...index.entries]
-          .filter(([, en]) => canServe(en))
-          .map(([name, en]) => ({ name, size: en.size }));
-        return new Response(JSON.stringify(files), {
-          headers: { 'Content-Type': 'application/json', 'Cache-Control': 'private, max-age=300' },
-        });
-      }
-
-      if (playlist) {
-        const fileName = url.searchParams.get('file') || '';
-        const en = index.entries.get(fileName);
-        if (!en || !canServe(en))
-          return new Response('File not found in the archive.', { status: 404 });
-        const stream = new URL('/video', url.origin);
-        for (const [k, v] of url.searchParams) stream.searchParams.append(k, v);
-        const title = baseName(fileName);
-        const body = '#EXTM3U\n#EXTINF:-1,' + title + '\n' + stream.href + '\n';
-        return new Response(req.method === 'HEAD' ? null : body, {
-          headers: {
-            'Content-Type': 'audio/x-mpegurl; charset=utf-8',
-            'Content-Disposition': contentDisposition(title.replace(/\.[^.]+$/, '') + '.m3u'),
-            'Cache-Control': 'private, no-store',
-            'Content-Security-Policy': 'sandbox',
-          },
-        });
-      }
-
-      return await serveFile(req, parts, index, url.searchParams.get('file') || '', download, ctx);
-    } catch (e) {
-      return new Response('Error: ' + e.message, { status: 500 });
+      if (url.pathname.endsWith('/list') || url.pathname === '/telegram')
+        return json(req, { error: issue.message }, issue.status);
+      if (
+        req.headers.get('Accept')?.includes('text/html') ||
+        ['/', '/archive', '/connect', '/movi'].includes(url.pathname)
+      )
+        return page(
+          req,
+          errorPage(
+            issue.status === 404
+              ? 'Page not found'
+              : issue.status === 410
+                ? 'Link expired'
+                : issue.status === 403
+                  ? 'Access unavailable'
+                  : 'Could not open this link',
+            issue.message,
+            url.pathname === '/connect',
+          ),
+          issue.status,
+        );
+      return new Response(req.method === 'HEAD' ? null : issue.message, {
+        status: issue.status,
+        headers: privateHeaders,
+      });
     }
   },
 };

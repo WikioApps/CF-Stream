@@ -1,12 +1,8 @@
 import { scanRar } from './rar.js';
-import { makeReader } from './reader.js';
+import { makeReader } from './layout.js';
 import { scan7z } from './seven-zip.js';
 import { scanTar, tarChecksumOk } from './tar.js';
 import { scanZip } from './zip.js';
-import { enc, hex } from '../shared/bytes.js';
-import { partSize, vget } from '../streaming/ranges.js';
-
-const INDEXES = new Map();
 
 function detectFormat(h) {
   const eq = (sig) => sig.every((v, i) => h[i] === v);
@@ -28,15 +24,21 @@ function detectFormat(h) {
   return null;
 }
 
-async function scanArchive(parts) {
-  const sizes = await Promise.all(parts.map(partSize));
+export async function scanArchive(parts, samples) {
+  const head = samples.get(parts[0]).head,
+    identities = parts.map((url) => {
+      const { size, etag, modified } = samples.get(url);
+      return { size, etag, modified };
+    }),
+    sizes = identities.map((i) => i.size);
   const total = sizes.reduce((a, b) => a + b, 0);
-  const fmt = detectFormat(await vget(parts, sizes, 0, Math.min(total, 1024) - 1));
-  if (fmt === 'zip') return scanZip(parts, sizes);
+  const fmt = detectFormat(head);
+  if (fmt === 'zip') return { ...(await scanZip(parts, sizes)), identities };
   if (fmt === null) {
     try {
-      return await scanZip(parts, sizes);
+      return { ...(await scanZip(parts, sizes)), identities };
     } catch (e) {
+      if (e.status) throw e;
       throw new Error(
         'Not a supported archive (zip, 7z, rar or tar). Check that all the parts were sent and are named .001, .002 or .part1, .part2.',
       );
@@ -49,49 +51,9 @@ async function scanArchive(parts) {
         '). It cannot be read without unpacking all of it. Pack the files as a plain .tar, or as .zip, .rar or .7z in store mode (no compression).',
     );
   }
-  if (fmt === '7z') return Object.assign({ sizes }, await scan7z(parts, sizes, total));
+  if (fmt === '7z') return Object.assign({ sizes, identities }, await scan7z(parts, sizes, total));
   const rd = makeReader(parts, sizes, total);
   const res =
-    fmt === 'tar'
-      ? await scanTar(rd, total)
-      : await scanRar(parts, sizes, rd, total, fmt === 'rar5');
-  return Object.assign({ sizes }, res);
-}
-
-export async function buildIndex(parts, ctx) {
-  const key = parts.join('\n');
-  let hit = INDEXES.get(key);
-  if (hit && hit.until > Date.now()) return hit.promise;
-
-  const promise = (async () => {
-    const cache = typeof caches !== 'undefined' ? caches.default : null;
-    let cacheKey;
-    if (cache) {
-      cacheKey =
-        'https://archive-index.invalid/' +
-        hex(await crypto.subtle.digest('SHA-256', enc.encode(key)));
-      const saved = await cache.match(cacheKey);
-      if (saved) {
-        const j = await saved.json();
-        return { sizes: j.sizes, entries: new Map(j.entries), truncated: j.truncated };
-      }
-    }
-    const index = await scanArchive(parts);
-    if (cache) {
-      const body = JSON.stringify({
-        sizes: index.sizes,
-        entries: [...index.entries],
-        truncated: index.truncated,
-      });
-      ctx.waitUntil(
-        cache.put(cacheKey, new Response(body, { headers: { 'Cache-Control': 'max-age=3600' } })),
-      );
-    }
-    return index;
-  })();
-
-  if (INDEXES.size >= 20) INDEXES.delete(INDEXES.keys().next().value);
-  INDEXES.set(key, { promise, until: Date.now() + 3600000 });
-  promise.catch(() => INDEXES.delete(key));
-  return promise;
+    fmt === 'tar' ? await scanTar(rd, total) : await scanRar(parts, sizes, rd, total, fmt === 'rar5');
+  return Object.assign({ sizes, identities }, res);
 }

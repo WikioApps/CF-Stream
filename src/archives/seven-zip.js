@@ -1,6 +1,6 @@
 import { lzma1Decode, lzma2Decode } from './lzma.js';
-import { MB, dvOf, hex } from '../shared/bytes.js';
-import { vget } from '../streaming/ranges.js';
+import { MB, dvOf, hex } from '../util.js';
+import { vget } from '../origin.js';
 
 const MAX_7Z_HEADER = 4 * MB;
 
@@ -26,13 +26,14 @@ class R7 {
   }
   count() {
     const n = this.num();
-    if (n > 100000) throw new Error('This 7z archive has too many entries.');
+    if (n > 20000) throw new Error('This 7z archive has too many entries.');
     return n;
   }
   u32() {
     return (this.byte() | (this.byte() << 8) | (this.byte() << 16) | (this.byte() << 24)) >>> 0;
   }
   bytes(n) {
+    if (!Number.isSafeInteger(n) || n < 0 || this.p + n > this.b.length) throw bad7z();
     const s = this.b.subarray(this.p, this.p + n);
     this.p += n;
     return s;
@@ -217,15 +218,14 @@ export async function scan7z(parts, sizes, total) {
     nSize = Number(dv.getBigUint64(20, true));
   const entries = new Map();
   if (nSize === 0) return { entries, truncated: false };
-  if (32 + nOff + nSize > total)
+  if (!Number.isSafeInteger(nOff) || !Number.isSafeInteger(nSize) || 32 + nOff + nSize > total)
     throw new Error('The end of this 7z archive is missing. Check that all the parts were sent.');
   if (nSize > MAX_7Z_HEADER) throw new Error('The file list of this 7z archive is too large.');
   let hdr = await get(32 + nOff, nSize);
   for (let round = 0; hdr[0] !== 0x01; round++) {
     if (hdr[0] !== 0x17 || round > 3) throw bad7z();
     const si = parse7zStreams(new R7(hdr, 1));
-    if (!si.folders.length || !(si.packSizes[0] > 0) || si.packSizes[0] > MAX_7Z_HEADER)
-      throw bad7z();
+    if (!si.folders.length || !(si.packSizes[0] > 0) || si.packSizes[0] > MAX_7Z_HEADER) throw bad7z();
     hdr = decode7zFolder(si.folders[0], await get(32 + si.packPos, si.packSizes[0]));
   }
 

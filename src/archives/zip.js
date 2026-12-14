@@ -1,5 +1,5 @@
-import { decodeName } from './reader.js';
-import { vget } from '../streaming/ranges.js';
+import { decodeName } from './layout.js';
+import { vget } from '../origin.js';
 
 export async function scanZip(parts, sizes) {
   const total = sizes.reduce((a, b) => a + b, 0);
@@ -8,13 +8,18 @@ export async function scanZip(parts, sizes) {
 
   let pos = -1;
   for (let i = tail.length - 22; i >= 0; i--) {
-    if (tail[i] === 0x50 && tail[i + 1] === 0x4b && tail[i + 2] === 5 && tail[i + 3] === 6) {
+    if (
+      tail[i] === 0x50 &&
+      tail[i + 1] === 0x4b &&
+      tail[i + 2] === 5 &&
+      tail[i + 3] === 6 &&
+      i + 22 + tail[i + 20] + 256 * tail[i + 21] === tail.length
+    ) {
       pos = i;
       break;
     }
   }
-  if (pos < 0)
-    throw new Error('Not a zip (end record not found). Check that all the parts were sent.');
+  if (pos < 0) throw new Error('Not a zip (end record not found). Check that all the parts were sent.');
 
   const dv = new DataView(tail.buffer, pos);
   let cdDisk = dv.getUint16(6, true);
@@ -52,6 +57,10 @@ export async function scanZip(parts, sizes) {
     cdOff = Number(zv.getBigUint64(48, true));
   }
 
+  if (!Number.isSafeInteger(cdSize) || cdSize > 4 * 1024 * 1024)
+    throw new Error('The ZIP file list is too large. Split it into smaller archives.');
+  if (cdDisk >= sizes.length || !Number.isSafeInteger(cdOff) || base[cdDisk] + cdOff + cdSize > total)
+    throw new Error('The ZIP directory is incomplete. Send all archive parts.');
   const cd = cdSize ? await read(base[cdDisk] + cdOff, cdSize) : new Uint8Array(0);
   const cv = new DataView(cd.buffer);
   const entries = new Map();
@@ -69,11 +78,13 @@ export async function scanZip(parts, sizes) {
     let off = cv.getUint32(p + 42, true);
     let unicodePath = null;
 
+    if (p + 46 + nlen + elen + clen > cd.length) throw new Error('The ZIP directory is incomplete.');
     let q = p + 46 + nlen;
     const qend = q + elen;
     while (q + 4 <= qend) {
       const id = cv.getUint16(q, true),
         len = cv.getUint16(q + 2, true);
+      if (q + 4 + len > qend) throw new Error('Invalid ZIP file header.');
       if (id === 1) {
         let r = q + 4;
         if (usize === 0xffffffff) {
@@ -107,6 +118,11 @@ export async function scanZip(parts, sizes) {
         crc,
         voff: base[disk] + off,
         data: null,
+        incomplete:
+          disk >= sizes.length ||
+          !Number.isSafeInteger(csize) ||
+          !Number.isSafeInteger(off) ||
+          base[disk] + off + 30 + csize > total,
       });
     }
     p += 46 + nlen + elen + clen;

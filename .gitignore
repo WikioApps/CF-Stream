@@ -6,3 +6,5 @@ dist/
 .env.*
 .dev.vars
 .dev.vars.*
+
+public/player/

@@ -1,5 +1,5 @@
-import { ScanLimit } from './reader.js';
-import { MB, u8str } from '../shared/bytes.js';
+import { ScanLimit } from './layout.js';
+import { MB, u8str } from '../util.js';
 
 export function tarChecksumOk(h) {
   if (h.length < 512 || h[0] === 0) return false;
@@ -33,7 +33,7 @@ export async function scanTar(rd, total) {
   };
   // PAX record lengths count bytes, including the length field and final newline.
   const paxRecords = (data) => {
-    const out = {};
+    const out = Object.create(null);
     for (let p = 0; p < data.length;) {
       let sp = p;
       while (sp < data.length && data[sp] !== 32) sp++;
@@ -56,6 +56,7 @@ export async function scanTar(rd, total) {
       const type = String.fromCharCode(h[156] || 48);
       const meta = type === 'L' || type === 'x' || type === 'K' || type === 'g';
       if (!meta && pax && pax.size !== undefined) size = Number(pax.size);
+      if (!Number.isSafeInteger(size) || size < 0) throw new Error('Invalid TAR entry size.');
       if (type === 'L' || type === 'x') {
         if (size > MB) throw new Error('This tar archive is damaged.');
         const data = await rd.read(pos + 512, size);

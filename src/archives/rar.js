@@ -1,5 +1,5 @@
-import { ScanLimit, decodeName } from './reader.js';
-import { MB, dvOf, u8str } from '../shared/bytes.js';
+import { ScanLimit, decodeName } from './layout.js';
+import { MB, dvOf, u8str } from '../util.js';
 
 function rarVint(b, p) {
   let v = 0,
@@ -8,6 +8,7 @@ function rarVint(b, p) {
     if (p + i >= b.length) throw new Error('Damaged RAR header.');
     const x = b[p + i];
     v += (x & 0x7f) * mul;
+    if (!Number.isSafeInteger(v)) throw new Error('Invalid RAR offset.');
     if (!(x & 0x80)) return [v, i + 1];
     mul *= 128;
   }
@@ -62,8 +63,7 @@ function rar4Name(raw, unicode) {
 
 function rarAdd(st, name, info, dataStart, dataSize) {
   let e = info.before ? st.open.get(name) : null;
-  if (info.before && !e)
-    throw new Error('A RAR part is missing, or the parts are in the wrong order.');
+  if (info.before && !e) throw new Error('A RAR part is missing, or the parts are in the wrong order.');
   if (!e) {
     e = { method: info.method, encrypted: info.encrypted, chunks: [] };
     st.list.push([name, e]);
@@ -119,6 +119,7 @@ async function rarVolume(rd, vs, ve, v5, st) {
         for (p = headEnd - extra; p < headEnd;) {
           const rs = next(),
             rstart = p;
+          if (rs < 1 || rstart + rs > headEnd) throw new Error('Invalid RAR record.');
           if (next() === 1) encrypted = true;
           p = rstart + rs;
         }

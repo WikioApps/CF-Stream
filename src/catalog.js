@@ -1,0 +1,177 @@
+import { DurableObject } from 'cloudflare:workers';
+import { CACHE_DAYS, DAY, PAGE_SIZE } from './config.js';
+import { scanArchive } from './archives/index.js';
+import { inspectParts } from './origin.js';
+import { orderParts, originName } from './archives/parts.js';
+import { canServe, dataStart } from './archives/layout.js';
+import { publicIssue, Problem } from './util.js';
+
+export class ArchiveRoom extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    this.sql = ctx.storage.sql;
+    this.sql.exec(
+      'CREATE TABLE IF NOT EXISTS archive (id INTEGER PRIMARY KEY, sources TEXT, expires INTEGER, info TEXT)',
+    );
+    this.sql.exec(
+      'CREATE TABLE IF NOT EXISTS files (name TEXT PRIMARY KEY, position INTEGER, detail TEXT)',
+    );
+    this.sql.exec('CREATE INDEX IF NOT EXISTS file_order ON files(position)');
+  }
+  record() {
+    return this.sql.exec('SELECT * FROM archive WHERE id=1').toArray()[0];
+  }
+  async attach(parts, minExpiry = 0) {
+    const now = Date.now(),
+      old = this.record();
+    if (
+      old &&
+      old.expires > now &&
+      old.expires >= minExpiry &&
+      old.expires - now > (CACHE_DAYS - 1) * DAY
+    )
+      return;
+    if (!old || old.expires <= now) this.sql.exec('DELETE FROM files');
+    const expiry = now + CACHE_DAYS * DAY;
+    this.sql.exec(
+      'INSERT OR REPLACE INTO archive VALUES(1,?,?,?)',
+      JSON.stringify(parts),
+      expiry,
+      old && old.expires > now ? old.info : null,
+    );
+    await this.ctx.storage.setAlarm(expiry);
+  }
+  async alarm() {
+    const record = this.record();
+    if (record && record.expires > Date.now()) {
+      await this.ctx.storage.setAlarm(record.expires);
+      return;
+    }
+    this.ctx.storage.transactionSync(() => {
+      this.sql.exec('DELETE FROM files');
+      this.sql.exec('DELETE FROM archive');
+    });
+  }
+  async scan(record) {
+    const sources = JSON.parse(record.sources),
+      samples = await inspectParts(sources);
+    const parts = await orderParts(sources, samples);
+    const index = await scanArchive(parts, samples);
+    const files = [];
+    let skipped = 0,
+      total = 0;
+    for (const [name, en] of index.entries) {
+      if (!canServe(en) || !Number.isSafeInteger(en.size) || en.size < 0 || name.length > 4096) {
+        skipped++;
+        continue;
+      }
+      files.push([name, en]);
+      total += en.size;
+    }
+    if (files.length > 8000)
+      throw new Problem(422, 'This archive has over 8,000 files. Send a smaller archive.');
+    const info = {
+      parts,
+      sizes: index.sizes,
+      identities: index.identities,
+      title: originName(samples.get(parts[0]), parts[0]) || 'Archive',
+      count: files.length,
+      skipped,
+      partial: !!index.truncated,
+      total,
+      stamp: crypto.randomUUID(),
+      checked: Date.now(),
+    };
+    this.ctx.storage.transactionSync(() => {
+      this.sql.exec('DELETE FROM files');
+      for (let i = 0; i < files.length; i += 28) {
+        const group = files.slice(i, i + 28);
+        this.sql.exec(
+          'INSERT INTO files VALUES ' + group.map(() => '(?,?,?)').join(','),
+          ...group.flatMap(([n, e], j) => [n, i + j, JSON.stringify(e)]),
+        );
+      }
+      this.sql.exec('UPDATE archive SET info=? WHERE id=1', JSON.stringify(info));
+    });
+    return info;
+  }
+  async ready() {
+    const record = this.record();
+    if (!record || record.expires <= Date.now())
+      throw new Problem(410, 'This archive has expired. Send its source link to the bot again.');
+    const saved = record.info && JSON.parse(record.info);
+    if (
+      saved &&
+      (saved.identities.every((x) => x.etag || x.modified) || Date.now() - saved.checked < 3_600_000)
+    )
+      return saved;
+    if (!this.loading)
+      this.loading = this.scan(record).finally(() => {
+        this.loading = null;
+      });
+    return this.loading;
+  }
+  async page(offset = 0, search = '') {
+    try {
+      const i = await this.ready();
+      const filter = search ? 'WHERE instr(lower(name), lower(?))>0' : '',
+        args = search ? [search] : [];
+      const rows = this.sql
+        .exec(
+          'SELECT name,detail FROM files ' + filter + ' ORDER BY position LIMIT ? OFFSET ?',
+          ...args,
+          PAGE_SIZE + 1,
+          offset,
+        )
+        .toArray();
+      return {
+        title: i.title,
+        count: i.count,
+        skipped: i.skipped,
+        partial: i.partial,
+        total: i.total,
+        files: rows.slice(0, PAGE_SIZE).map((r) => ({ name: r.name, size: JSON.parse(r.detail).size })),
+        next: rows.length > PAGE_SIZE ? offset + PAGE_SIZE : null,
+      };
+    } catch (e) {
+      return issue(e);
+    }
+  }
+  async locate(name) {
+    try {
+      const i = await this.ready(),
+        row = this.sql.exec('SELECT detail FROM files WHERE name=?', name).toArray()[0];
+      if (!row)
+        throw new Problem(
+          404,
+          'This file is no longer in the archive. Choose another file from the list.',
+        );
+      const entry = JSON.parse(row.detail);
+      if (entry.data === null) {
+        await dataStart(i.parts, i.sizes, entry);
+        if (
+          !Number.isSafeInteger(entry.data) ||
+          entry.data + entry.size > i.sizes.reduce((a, b) => a + b, 0)
+        )
+          throw new Problem(422, 'This file is incomplete. Send all parts of the archive.');
+        this.sql.exec(
+          'UPDATE files SET detail=? WHERE name=? AND EXISTS(SELECT 1 FROM archive WHERE json_extract(info,?)=?)',
+          JSON.stringify(entry),
+          name,
+          '$.stamp',
+          i.stamp,
+        );
+      }
+      return { parts: i.parts, sizes: i.sizes, identities: i.identities, entry, stamp: i.stamp };
+    } catch (e) {
+      return issue(e);
+    }
+  }
+  invalidate(stamp) {
+    this.sql.exec('UPDATE archive SET info=NULL WHERE json_extract(info,?)=?', '$.stamp', stamp);
+  }
+}
+function issue(error) {
+  const e = publicIssue(error);
+  return { error: e.message, status: e.status };
+}

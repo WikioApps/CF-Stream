@@ -10,6 +10,8 @@ class LzmaDecoder {
     this.setProps(3, 0, 2);
   }
   setProps(lc, lp, pb) {
+    if (!(lc >= 0 && lp >= 0 && lc <= 8 && lp <= 4 && pb >= 0 && pb <= 4))
+      throw new Error('Invalid 7z decoder settings.');
     this.lc = lc;
     this.lp = lp;
     this.pb = pb;
@@ -66,8 +68,7 @@ class LzmaDecoder {
   initRC(buf, pos) {
     if (buf[pos] !== 0) throw new Error('Damaged 7z header data.');
     this.buf = buf;
-    this.code =
-      ((buf[pos + 1] << 24) | (buf[pos + 2] << 16) | (buf[pos + 3] << 8) | buf[pos + 4]) >>> 0;
+    this.code = ((buf[pos + 1] << 24) | (buf[pos + 2] << 16) | (buf[pos + 3] << 8) | buf[pos + 4]) >>> 0;
     this.range = 0xffffffff;
     this.pos = pos + 5;
   }
@@ -141,6 +142,8 @@ class LzmaDecoder {
     return dist;
   }
   decode(limit) {
+    if (!Number.isSafeInteger(limit) || limit > this.out.length)
+      throw new Error('Invalid 7z header length.');
     const out = this.out;
     while (this.outPos < limit) {
       const rel = this.outPos - this.dictStart;
@@ -202,7 +205,7 @@ class LzmaDecoder {
       }
       len += 2;
       if (this.rep0 >= rel) throw new Error('Damaged 7z header data.');
-      const n = Math.min(len, out.length - this.outPos);
+      const n = Math.min(len, limit - this.outPos);
       let src = this.outPos - this.rep0 - 1;
       for (let i = 0; i < n; i++) out[this.outPos++] = out[src++];
     }
@@ -251,6 +254,7 @@ export function lzma2Decode(input, outSize) {
       const [lc, lp, pb] = lzmaProps(input[p++]);
       dec.setProps(lc, lp, pb);
     } else if (mode === 1) dec.resetState();
+    if (p + packed > input.length || packed < 5) throw new Error('Incomplete 7z header.');
     dec.initRC(input, p);
     dec.decode(dec.outPos + unp);
     p += packed;
