@@ -1,4 +1,4 @@
-# CF Stream
+# CF Stream tg
 
 Open a ZIP, 7z, RAR or TAR link in Telegram and choose a file to watch or download. The bot sends one archive card. The website shows the file list, size and download button for each entry.
 
