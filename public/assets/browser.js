@@ -54,100 +54,135 @@ function showHistory() {
 function setupForm() {
   const form = $('open');
   const max = Number(form.dataset.max);
-  const single = $('source');
-  const multiple = $('parts');
-  const split = $('split');
-  const submit = $('submit');
+  const list = $('links');
+  const sample = list.firstElementChild.cloneNode(true);
+  const composer = list.parentElement;
   const feedback = $('feedback');
-  const activeField = () => (split.checked ? multiple : single);
-  const lines = (text) =>
-    text
-      .split(/\r?\n/)
-      .map(pastedLink)
-      .filter(Boolean);
-  let pending;
+  const submit = $('submit');
+  const fields = () => [...list.querySelectorAll('input')];
+  const motion = matchMedia('(prefers-reduced-motion: no-preference)');
+  let pending, transition;
 
   function update() {
     pending?.abort();
     pending = null;
     feedback.textContent = '';
-    $('fallback').hidden = true;
     form.removeAttribute('aria-busy');
     submit.disabled = false;
     submit.querySelector('span').textContent = 'Open archive';
-    single.hidden = split.checked;
-    multiple.hidden = !split.checked;
-    $('part-count').hidden = !split.checked;
-    const count = lines(multiple.value).length;
-    $('part-count').textContent = count + ' of ' + max + ' parts';
-    $('paste').hidden = !!activeField().value;
-    $('erase').hidden = !$('paste').hidden;
-    single.removeAttribute('aria-invalid');
-    multiple.removeAttribute('aria-invalid');
+    const inputs = fields();
+    const split = inputs.length > 1;
+    $('part-info').hidden = !split;
+    $('part-count').textContent = inputs.length + ' of ' + max + ' parts';
+    $('add').disabled = inputs.length >= max;
+    inputs.forEach((input, i) => {
+      const row = input.parentElement;
+      input.id = i ? 'source-' + (i + 1) : 'source';
+      input.placeholder = split ? 'Paste a link' : 'Paste a direct download link';
+      input.setAttribute('aria-label', split ? 'Link for part ' + (i + 1) : 'Direct archive link');
+      input.removeAttribute('aria-invalid');
+      row.querySelector('.number').textContent = i + 1;
+      row.querySelector('.paste').hidden = !!input.value;
+      const erase = row.querySelector('.erase');
+      erase.hidden = !split && !input.value;
+      erase.setAttribute('aria-label', split ? 'Remove part ' + (i + 1) : 'Clear link');
+    });
   }
-  function switchMode() {
-    if (split.checked && !multiple.value) multiple.value = single.value;
-    if (!split.checked && !single.value) single.value = lines(multiple.value)[0] || '';
+
+  // Measure again on each edit so rapid additions interrupt the transition cleanly.
+  function editRows(edit) {
+    const before = composer.offsetHeight;
+    transition?.cancel();
+    edit();
     update();
+    if (motion.matches && composer.animate && before !== composer.offsetHeight)
+      transition = composer.animate(
+        [{ height: before + 'px' }, { height: composer.offsetHeight + 'px' }],
+        { duration: 240, easing: 'cubic-bezier(.22,.72,.24,1)' },
+      );
   }
-  function paste(text) {
-    const pasted = lines(text);
-    const links = split.checked ? pasted : [...new Set(pasted)];
-    if (links.length > 1) split.checked = true;
-    activeField().value = links.join('\n');
-    update();
-    if (!matchMedia('(pointer: coarse)').matches) activeField().focus();
+  function addRow() {
+    const row = sample.cloneNode(true);
+    list.append(row);
+    return row.querySelector('input');
   }
   function explain(message) {
     feedback.textContent = message;
     feedback.scrollIntoView({ block: 'nearest' });
   }
-  function invalid(message) {
-    activeField().setAttribute('aria-invalid', 'true');
-    activeField().focus();
+  function invalid(input, message) {
+    input.setAttribute('aria-invalid', 'true');
+    input.focus();
     explain(message);
   }
-  form.oninput = (event) => (event.target.name === 'mode' ? switchMode() : update());
-  single.onpaste = (event) => {
+
+  function paste(input, text) {
+    const inputs = fields();
+    const lines = text.split(/\r\n?|\n/).map(pastedLink).filter(Boolean);
+    if (!lines.length) return explain('Your clipboard is empty.');
+    // A repeated copy of one URL is harmless. Keep duplicates in a split
+    // archive visible so the viewer can repair a missing or repeated part.
+    const links = inputs.length === 1 && new Set(lines).size === 1 ? [lines[0]] : lines;
+    const index = inputs.indexOf(input);
+    const parts = inputs.map((field) => field.value);
+    // Fill consecutive blank rows first. Keep any later links in their original order.
+    let replace = 1;
+    while (replace < links.length && parts[index + replace] === '') replace++;
+    parts.splice(index, replace, ...links);
+    if (parts.length > max)
+      return invalid(input, 'Use up to ' + max + ' parts of one archive. Open separate archives one at a time.');
+    editRows(() => parts.forEach((link, i) => (inputs[i] || addRow()).value = link));
+    if (!matchMedia('(pointer: coarse)').matches) input.focus();
+  }
+  list.oninput = update;
+  list.onpaste = (event) => {
     const text = event.clipboardData?.getData('text/plain');
-    if (text && (lines(text).length > 1 || pastedLink(text) !== text.trim())) {
+    if (text && (/\r|\n/.test(text) || pastedLink(text) !== text.trim())) {
       event.preventDefault();
-      paste(text);
+      paste(event.target, text);
     }
   };
-  $('paste').onclick = async () => {
-    const target = activeField();
+  list.onclick = async (event) => {
+    const button = event.target.closest('button');
+    if (!button) return;
+    const row = button.closest('.field');
+    const input = row.querySelector('input');
+    if (button.classList.contains('erase')) {
+      const adjacent = row.previousElementSibling || row.nextElementSibling;
+      editRows(() => {
+        if (adjacent) row.remove();
+        else input.value = '';
+      });
+      (adjacent || row).querySelector('input').focus();
+      return;
+    }
     try {
       const text = await navigator.clipboard.readText();
-      if (target !== activeField() || target.value) return;
-      if (text.trim()) paste(text);
-      else explain('Your clipboard is empty.');
+      if (input.isConnected && !input.value) paste(input, text);
     } catch {
-      target.focus();
+      input.focus();
       explain('Clipboard access is unavailable. Paste directly into the field.');
     }
   };
-  $('erase').onclick = () => {
-    activeField().value = '';
-    update();
-    activeField().focus();
+  $('add').onclick = () => {
+    if (list.childElementCount >= max) return;
+    editRows(addRow);
+    const blank = fields().find((input) => !input.value);
+    blank.focus({ preventScroll: true });
+    blank.scrollIntoView({ block: 'nearest' });
   };
   form.onsubmit = async (event) => {
     event.preventDefault();
     if (pending) return;
-    const parts = lines(activeField().value);
-    if (!parts.length) return invalid('Paste a direct archive link first.');
-    if (split.checked && parts.length < 2)
-      return invalid('Enter at least two links, one per line.');
-    if (parts.length > max) return invalid('Use up to ' + max + ' parts for one archive.');
-    if (new Set(parts).size !== parts.length)
-      return invalid('Remove duplicate links. Each part needs its own URL.');
+    const inputs = fields();
+    const parts = inputs.map((input) => pastedLink(input.value));
     for (const [i, part] of parts.entries()) {
+      const label = parts.length === 1 ? 'Paste' : 'Part ' + (i + 1) + ' needs';
+      if (!part) return invalid(inputs[i], label + ' a direct download link.');
       if (!/^https?:\/\/\S+$/i.test(part) || (URL.canParse && !URL.canParse(part)))
-        return invalid(
-          (split.checked ? 'Part ' + (i + 1) + ' needs' : 'Enter') +
-            ' a full link starting with https:// or http://.',
-        );
+        return invalid(inputs[i], label + ' a full link starting with https:// or http://.');
+      if (parts.indexOf(part) !== i)
+        return invalid(inputs[i], 'Parts ' + (parts.indexOf(part) + 1) + ' and ' + (i + 1) + ' have the same link. Check the order or remove the duplicate.');
     }
     const controller = new AbortController();
     pending = controller;
@@ -166,7 +201,6 @@ function setupForm() {
       if (controller.signal.aborted) return;
       if (!response.ok) {
         update();
-        $('fallback').hidden = response.status === 400;
         explain(result.error || 'Could not read the archive. Check the link and try again.');
         return;
       }
@@ -194,12 +228,8 @@ document.addEventListener('DOMContentLoaded', () => {
     button.onclick = () => {
       if (button.dataset.dialog === 'recent') showHistory();
       const dialog = $(button.dataset.dialog);
-      if (button.hasAttribute('data-requirements')) {
-        const first = dialog.querySelector('details');
-        first.open = true;
-        dialog.scrollTop = 0;
-      }
       dialog.showModal();
+      dialog.scrollTop = 0;
     };
   }
   for (const dialog of document.querySelectorAll('dialog')) {
@@ -285,9 +315,6 @@ function setupArchive() {
     extended = false,
     loadId = 0,
     scanAbort,
-    track = null,
-    cues = [],
-    offset = 0,
     lastSave = 0,
     engineLoad,
     searchTimer;
@@ -453,10 +480,15 @@ function setupArchive() {
       const group = document.createDocumentFragment();
       for (const file of data.files) {
         if (file.deflated) deflated.add(file.name);
+        if (file.size && fileIcon(file.name) === 'subtitles' && !sidecars.has(file.name)) {
+          sidecars.set(file.name, file);
+          subtitleGroup.append(new Option(file.name, 'file:' + file.name));
+        }
         files.push(file);
         group.append(row(file));
       }
       $('filelist').append(group);
+      renderTracks();
       if (active) markCurrent();
       next = data.next;
       $('more').hidden = next === null;
@@ -506,7 +538,6 @@ function setupArchive() {
     } catch {}
     media.remove();
     media = null;
-    track = null;
   }
   function openExternal(name) {
     const full = new URL(fileUrl('/video', name), location.origin);
@@ -581,18 +612,14 @@ function setupArchive() {
       ? 'This browser can’t play the video. Download just this file and try a player such as VLC.'
       : extended
       ? 'The link works, but this video could not be decoded. Try an external player or download the file.'
-      : 'The link works. Try the compatibility player for this video format.';
+      : 'The link works. Switch to Movi to try this video format.';
   }
-  async function select(name, compat = false, at, fallback = !compat) {
+  async function select(name, compat = extended, at, fallback = !compat) {
     const version = ++loadId,
       changed = active !== name;
     if (active && !media?.ended && media?.currentTime > 0) save(media.currentTime);
     teardown();
-    if (changed) {
-      cues = [];
-      offset = 0;
-      $('delay').textContent = '0.0 s';
-    }
+    resetTracks(changed);
     active = name;
     markCurrent();
     extended = compat;
@@ -608,31 +635,30 @@ function setupArchive() {
     else $('savedl').download = filename;
     $('external').hidden = local;
     $('copy').parentElement.hidden = local;
-    $('options').parentElement.hidden = local && extended;
-    $('options').parentElement.querySelector('summary').textContent =
-      local ? 'Player settings' : 'Player settings & links';
     if (!local) $('external').href = openExternal(name);
-    $('engine').textContent = extended ? 'Use standard player' : 'Compatibility player';
-    $('options').hidden = extended;
+    $('engine').value = extended ? 'movi' : 'native';
     $('resume').hidden = true;
-    $('playerstatus').textContent = extended ? 'Loading the compatibility player…' : '';
+    $('playerstatus').textContent = extended ? 'Loading Movi…' : '';
     showPlayer();
-    let adapter;
+    let adapter, blob;
     if (extended) {
       try {
         await loadEngine();
+        if (picker) blob = await savedZip.blob(name);
       } catch {
         if (version === loadId)
           $('playerstatus').textContent =
-            'Compatibility player could not load. Try the standard player or open the file in VLC.';
+            'Movi could not load. Switch to the browser player or open the file in VLC.';
         return;
       }
       if (loadId !== version) return;
       media = document.createElement('movi-player');
-      for (const a of ['controls', 'autoplay', 'playsinline', 'subtitlepicker']) media.setAttribute(a, '');
+      for (const a of ['controls', 'autoplay', 'playsinline']) media.setAttribute(a, '');
       media.setAttribute('wasmurl', '/player/0.4.1/movi.wasm');
+      media.setAttribute('themecolor', '#ff7539 #ff7539');
       media.setAttribute('title', leaf(name));
-      if (resume > 4) media.setAttribute('startat', String(Math.floor(resume)));
+      media.objectFit = $('fit').value;
+      if (resume > 0) media.setAttribute('startat', String(resume));
       const url = new URL(fileUrl('/video', name), location.origin).href;
       if (linear && window.Movi?.HttpSource) {
         // Movi 0.4.1 normally requests offsets. Deflate is a forward-only stream.
@@ -645,8 +671,12 @@ function setupArchive() {
           }
         }
         adapter = new LinearSource(url, {}, 16);
-      } else media.setAttribute('src', url);
-      $('playerstatus').textContent = 'Use the player settings for audio tracks and subtitles.';
+      } else if (!blob) media.setAttribute('src', url);
+      media.addEventListener('loadedmetadata', () => {
+        if (version !== loadId) return;
+        media.playbackRate = Number($('speed').value);
+        $('playerstatus').textContent = '';
+      }, { once: true });
       media.addEventListener('errordisplay', () => diagnose(version, null, false), { once: true });
     } else {
       media = document.createElement('video');
@@ -659,10 +689,8 @@ function setupArchive() {
         'loadedmetadata',
         () => {
           if (version !== loadId) return;
-          if (resume > 4 && resume < media.duration - 3) media.currentTime = resume;
+          if (resume > 0 && resume < media.duration - 3) media.currentTime = resume;
           media.playbackRate = Number($('speed').value);
-
-          applySubtitles();
         },
         { once: true },
       );
@@ -688,15 +716,16 @@ function setupArchive() {
       });
     }
     const current = media;
+    bindTracks(current);
     current.addEventListener('playing', () => {
       if (version !== loadId) return;
       $('resume').hidden = true;
       $('playerstatus').textContent = current.muted
         ? 'Unmute the player to hear the audio.'
         : linear
-          ? 'Compressed video plays from the start. Download it to skip ahead.'
+          ? 'Switching players restarts this compressed video. Download it to skip ahead.'
         : !extended && /\.mkv$/i.test(name)
-          ? 'No sound? Try the compatibility player for other audio formats.'
+          ? 'For more audio and subtitle tracks, switch to Movi.'
           : '';
     });
     current.addEventListener('volumechange', () => {
@@ -721,17 +750,22 @@ function setupArchive() {
     });
     $('screen').append(current);
     if (adapter) current.sourceAdapter = adapter;
+    if (blob) current.src = new File([blob], filename, { type: blob.type });
     if (!compat) current.play().catch((error) => {
       if (version === loadId && error.name === 'NotAllowedError')
         $('playerstatus').textContent = 'Press Play to start the video.';
     });
   }
   $('resume').onclick = () => select(active, extended, media?.currentTime || position());
-  $('engine').onclick = () => select(active, !extended, media?.currentTime || position(), false);
+  function switchPlayer(movi) {
+    return select(active, movi, media?.currentTime ?? position(), false);
+  }
+  $('engine').onchange = () => switchPlayer($('engine').value === 'movi');
   $('close').onclick = () => {
     ++loadId;
     if (!media?.ended && media?.currentTime) save(media.currentTime);
     teardown();
+    resetTracks(true);
     const trigger = $('filelist').querySelector('[aria-current] button');
     active = '';
     markCurrent();
@@ -740,7 +774,9 @@ function setupArchive() {
     (trigger || $('share') || $('another')).focus();
   };
   $('fit').onchange = () => {
-    if (media) media.style.objectFit = $('fit').value;
+    if (!media) return;
+    if (extended) media.objectFit = $('fit').value;
+    else media.style.objectFit = $('fit').value;
   };
   $('speed').onchange = () => {
     if (media) media.playbackRate = Number($('speed').value);
@@ -778,51 +814,196 @@ function setupArchive() {
   };
   $('more').onclick = () => load(true);
   $('retry').onclick = () => load(Boolean(files.length && next));
-  function applySubtitles() {
-    if (!media || extended || !media.addTextTrack) return;
-    if (!track && !cues.length) return;
-    if (!track) track = media.addTextTrack('subtitles', 'Uploaded subtitles', '');
-    track.mode = 'hidden';
-    for (const cue of Array.from(track.cues || [])) track.removeCue(cue);
-    for (const c of cues) {
-      const start = Math.max(0, c.s + offset),
-        end = c.e + offset;
-      if (end > start)
-        track.addCue(new VTTCue(start, end, c.t.replace(/&/g, '&amp;').replace(/</g, '&lt;')));
+  // Only load subtitle bytes after the viewer chooses a file. A search or a
+  // second page of results can add more choices without disturbing playback.
+  const sidecars = new Map();
+  const subtitleGroup = document.createElement('optgroup');
+  subtitleGroup.label = 'From archive';
+  const audio = $('audio'), captions = $('captions'), message = $('trackstatus');
+  let upload, added, nativeTrack, pendingSub;
+  const nativeCaptions = () => Array.from(media.textTracks || [])
+    .filter((t) => t !== nativeTrack && ['subtitles', 'captions'].includes(t.kind));
+  function resetTracks(changed) {
+    pendingSub?.abort();
+    nativeTrack = null;
+    if (changed) upload = added = null;
+    message.textContent = '';
+    $('timing').hidden = true;
+    audio.replaceChildren(new Option('Loading…', ''));
+    captions.replaceChildren(new Option('Off', ''));
+    audio.disabled = captions.disabled = $('subadd').disabled = true;
+  }
+  function renderTracks() {
+    if (!media || $('subadd').disabled) return;
+    // Movi 0.4.1 mirrors declared text tracks only. The demuxer exposes the
+    // embedded tracks by stream ID, including same-language commentary.
+    const player = extended ? media.player : null;
+    const sounds = Array.from(media.audioTracks || []);
+    const texts = extended ? player?.getSubtitleTracks() || [] : nativeCaptions();
+    const selected = player?.trackManager.getActiveSubtitleTrack()?.id;
+    if (added) added.enabled = extended
+      ? media.getSubtitleLangs().some((t) => t.active && t.lang === 'custom')
+      : nativeTrack?.mode === 'showing';
+    const find = () => new Option('Find tracks in Movi…', 'movi');
+    const soundLabels = trackLabels(sounds);
+    const textLabels = trackLabels(texts);
+    audio.replaceChildren();
+    for (const [i, sound] of sounds.entries())
+      audio.add(new Option(soundLabels[i], String(i), false, sound.enabled));
+    if (!sounds.length) audio.add(new Option(extended ? 'No audio' : 'Default', ''));
+    captions.replaceChildren(new Option('Off', ''));
+    for (const [i, text] of texts.entries()) {
+      const on = extended ? selected === text.id : text.mode === 'showing';
+      captions.add(new Option(textLabels[i], String(i), false, on));
     }
-    track.mode = cues.length ? 'showing' : 'disabled';
+    if (upload) captions.add(new Option(upload.name, 'upload'));
+    if (sidecars.size) captions.append(subtitleGroup);
+    if (added?.enabled) captions.value = added.key;
+    if (!extended) {
+      audio.add(find());
+      captions.add(find());
+    }
+    audio.disabled = audio.options.length <= 1;
+    captions.disabled = captions.options.length <= 1;
+    $('timing').hidden = !added?.enabled;
+    $('delay').textContent = (added?.offset || 0).toFixed(1) + ' s';
+  }
+  function bindTracks(current) {
+    const refresh = () => {
+      if (media === current) renderTracks();
+    };
+    if (extended) {
+      for (const name of ['trackschange', 'audiotrackchange', 'subtitletrackchange'])
+        current.addEventListener(name, refresh);
+      current.addEventListener('aspectchange', () => {
+        if (media === current) $('fit').value = current.objectFit;
+      });
+    } else {
+      for (const list of [current.audioTracks, current.textTracks])
+        for (const name of ['change', 'addtrack', 'removetrack']) list?.addEventListener(name, refresh);
+    }
+    current.addEventListener('loadedmetadata', () => {
+      if (media !== current) return;
+      if (extended) timedText(current);
+      $('subadd').disabled = false;
+      if (added) applySubtitles();
+      refresh();
+    }, { once: true });
+  }
+  // Movi buffers packets for the previous track. Refill the current window
+  // immediately on a switch, except for forward-only Deflate streams.
+  function refreshWindow(current) {
+    if (media !== current || deflated.has(active)) return;
+    const time = current.currentTime;
+    if (Number.isFinite(time)) current.currentTime = time;
+  }
+  audio.onchange = () => {
+    if (audio.value === 'movi') return switchPlayer(true);
+    message.textContent = '';
+    const sounds = Array.from(media.audioTracks || []);
+    const chosen = sounds[Number(audio.value)];
+    if (!chosen) return;
+    if (extended) {
+      chosen.enabled = true;
+      refreshWindow(media);
+    } else {
+      for (const track of sounds) track.enabled = track === chosen;
+    }
+    renderTracks();
+  };
+  captions.onchange = async () => {
+    pendingSub?.abort();
+    message.textContent = '';
+    const key = captions.value;
+    if (key === 'movi') return switchPlayer(true);
+    if (key === 'upload' || key.startsWith('file:')) {
+      if (key !== added?.key) return addSubtitles(key === 'upload' ? upload : sidecars.get(key.slice(5)), key);
+      added.enabled = true;
+      applySubtitles();
+      return;
+    }
+    const current = media;
+    if (!extended) {
+      if (nativeTrack) nativeTrack.mode = 'disabled';
+      nativeCaptions().forEach((t, i) => t.mode = key === String(i) ? 'showing' : 'disabled');
+    } else {
+      const player = current.player;
+      const id = key ? player.getSubtitleTracks()[Number(key)]?.id : null;
+      try {
+        await current.selectSubtitleLang(null);
+        if (current !== media) return;
+        if (!(await player.selectSubtitleTrack(id))) throw Error();
+        if (id != null) refreshWindow(current);
+      } catch {
+        if (current === media) {
+          await player.selectSubtitleTrack(null);
+          message.textContent = 'This subtitle track could not be decoded. Try a subtitle file.';
+        }
+      }
+    }
+    if (current === media) renderTracks();
+  };
+  function applySubtitles() {
+    const { cues, offset, enabled } = added;
+    const shifted = cues.map(({ s, e, t }) => ({ start: Math.max(0, s + offset), end: e + offset, text: t }))
+      .filter(({ start, end }) => end > start);
+    if (extended) {
+      // Shift the added cues, not the demuxer. A global delay triggers a
+      // complete file scan when switching back to an embedded stream.
+      media.removeSubtitleCues('custom');
+      media.appendSubtitleCues(shifted, { lang: 'custom', label: 'Added subtitles', select: enabled });
+    } else {
+      if (enabled) for (const text of nativeCaptions()) text.mode = 'disabled';
+      nativeTrack ??= media.addTextTrack('subtitles', 'Added subtitles', '');
+      nativeTrack.mode = 'hidden';
+      for (const cue of Array.from(nativeTrack.cues || [])) nativeTrack.removeCue(cue);
+      for (const { start, end, text } of shifted)
+        nativeTrack.addCue(new VTTCue(start, end, text.replace(/&/g, '&amp;').replace(/</g, '&lt;')));
+      nativeTrack.mode = enabled ? 'showing' : 'disabled';
+    }
+    renderTracks();
+  }
+  async function addSubtitles(file, key) {
+    pendingSub?.abort();
+    const controller = new AbortController();
+    pendingSub = controller;
+    message.textContent = 'Reading subtitles…';
+    try {
+      if (file.size > 2_000_000) throw Error('Choose a subtitle file up to 2 MB.');
+      let source = file;
+      if (key !== 'upload') {
+        const res = await fetch(download(file.name), { signal: controller.signal });
+        if (!res.ok || Number(res.headers.get('Content-Length')) !== file.size) {
+          await res.body?.cancel();
+          throw Error('Could not read this subtitle file. Try downloading it and adding it from your device.');
+        }
+        source = res;
+      }
+      const text = await source.text();
+      if (controller.signal.aborted) return;
+      const cues = parseSubs(text, file.name);
+      if (!cues.length) throw Error('No subtitles found. Choose an SRT, VTT, ASS or SSA file.');
+      if (cues.length > 10000) throw Error('Choose a subtitle file with up to 10,000 cues.');
+      if (key === 'upload') upload = file;
+      added = { key, cues, offset: 0, enabled: true };
+      applySubtitles();
+      message.textContent = '';
+    } catch (err) {
+      if (controller.signal.aborted) return;
+      message.textContent = err.message || 'Could not read these subtitles.';
+      renderTracks();
+    }
   }
   $('subadd').onclick = () => $('subs').click();
-  $('subs').onchange = async (e) => {
-    const file = e.target.files[0];
-    e.target.value = '';
-    if (!file) return;
-    try {
-      if (file.size > 2_000_000) throw Error('Choose a subtitle file smaller than 2 MB.');
-      const version = loadId,
-        parsed = parseSubs(await file.text(), file.name);
-      if (version !== loadId) return;
-      if (!parsed.length)
-        throw Error('No subtitle cues found. Choose an SRT, VTT, ASS or SSA file.');
-      cues = parsed;
-      applySubtitles();
-      $('playerstatus').textContent = 'Subtitles loaded · ' + file.name;
-    } catch (err) {
-      $('playerstatus').textContent = err.message;
-    }
+  $('subs').onchange = (event) => {
+    const file = event.target.files[0];
+    event.target.value = '';
+    if (file) addSubtitles(file, 'upload');
   };
-  $('suboff').onclick = () => {
-    cues = [];
-    applySubtitles();
-    $('playerstatus').textContent = 'Subtitles off.';
-  };
-  for (const [id, step] of [
-    ['earlier', -0.5],
-    ['later', 0.5],
-  ])
+  for (const [id, step] of [['earlier', -0.5], ['later', 0.5]])
     $(id).onclick = () => {
-      offset += step;
-      $('delay').textContent = offset.toFixed(1) + ' s';
+      if (!added?.enabled) return;
+      added.offset += step;
       applySubtitles();
     };
   if (!picker) return load();
@@ -846,7 +1027,50 @@ function setupArchive() {
     }
   };
 }
-// Subtitle files stay on this device. Convert timestamps and strip styling for native cues.
+
+function trackLabels(tracks) {
+  const labels = tracks.map(({ language, label }, index) => {
+    let title = language && language !== 'und' ? language : '';
+    if (title) {
+      try { title = new Intl.DisplayNames(['en'], { type: 'language' }).of(title); } catch {}
+    }
+    const generic = /^(Track \d+|(Sound|Audio|Subtitle|Text|Video)\s*Handler)$/i;
+    const name = label && !generic.test(label.trim()) ? label : '';
+    if (title && name && title.toLowerCase() !== name.toLowerCase()) return title + ' · ' + name;
+    return title || name || 'Track ' + (index + 1);
+  });
+  return labels.map((name, i) =>
+    labels.indexOf(name) === labels.lastIndexOf(name) ? name : name + ' · ' + (i + 1)
+  );
+}
+
+// Movi 0.4.1 demuxes MP4 timed text (tx3g) but its slim decoder omits it.
+// Read the length-prefixed text, ignoring optional styling boxes.
+function timedText(current) {
+  const texts = current.player?.getSubtitleTracks();
+  if (!texts?.length || !texts.every((t) => t.codec === 'mov_text')) return;
+  current.setSubtitleRenderer({
+    configure() {},
+    render() {},
+    setDelay() {},
+    destroy() {},
+    clear() {
+      if (current.player?.trackManager.getActiveSubtitleTrack())
+        current.player.videoRenderer?.clearSubtitles();
+    },
+    pushPacket({ data, timestamp: start, duration }) {
+      if (data.length < 2 || !(duration > 0)) return;
+      const length = data[0] * 256 + data[1];
+      if (!length || length > data.length - 2) return;
+      const encoding = data[2] === 0xfe && data[3] === 0xff ? 'utf-16be'
+        : data[2] === 0xff && data[3] === 0xfe ? 'utf-16le' : 'utf-8';
+      const text = new TextDecoder(encoding).decode(data.subarray(2, 2 + length));
+      current.player?.videoRenderer?.setSubtitleCues([{ start, end: start + duration, text }]);
+    },
+  });
+}
+
+// Convert timestamps and strip styling for native and Movi cues.
 function stamp(value) {
   const fields = value.trim().replace(',', '.').split(':');
   if (fields.length < 2 || fields.length > 3) return NaN;

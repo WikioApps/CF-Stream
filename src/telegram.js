@@ -69,7 +69,11 @@ function guide(base, group, page) {
         ),
         section(
           'Video won’t start?',
-          'Try Compatibility player below the video. If the browser can’t decode it, download the file and open it in your usual player.',
+          'Change Player from Browser to Movi below the video. If neither works, save the file and open it in your usual player.',
+        ),
+        section(
+          'Audio and subtitles',
+          'Choose a language below the video. Switch to Movi to look for more tracks, or tap Add subtitles to use a file from your device.',
         ),
         section(
           'Link expired?',

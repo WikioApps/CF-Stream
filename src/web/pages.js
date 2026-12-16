@@ -31,14 +31,33 @@ const dialogs = [
   ),
 ].join('');
 
-const help = [
-  ['Which links work?', 'Use a direct download link for a ZIP (Store or Deflate), a plain TAR, or an uncompressed RAR or 7z. For public Pixeldrain ZIPs in Store mode, your browser connects directly to Pixeldrain to check access and read the files.'],
-  ['Why can I download the whole archive but not stream it?', 'The file host must allow partial downloads. Videos compressed with ZIP Deflate can only play from the beginning. Download the individual video to skip ahead, or create an archive in Store mode for seeking.'],
-  ['How do I open a split archive?', `Choose Split archive and paste all the links in order, one per line. Include each part once, up to ${MAX_LINKS} parts. Open separate archives one at a time.`],
-  ['Why is the video silent or blank?', 'Some browsers can play the picture but not the audio in an MKV file. Try the compatibility player below the video, or open the stream in a player such as VLC.'],
-  ['Who can open a shared link?', `Anyone who has it can browse the whole archive for up to ${LINK_HOURS} hours. A time limit set by the file host can shorten that window. Once it expires, submit a fresh download link.`],
-].map(([question, answer]) => `<details><summary>${question}${icon('plus')}</summary><p>${answer}</p></details>`).join('') +
-  `<a href="/local" class="secondary">${icon('folder-open')} Open a saved ZIP</a>`;
+const steps = [
+  ['Copy the download link', 'The link should start a download without asking you to sign in.'],
+  ['Paste the link', 'For split files, paste one link per line in order. Select Open archive.'],
+  ['Browse the files', 'Choose Play beside a video or use the download arrow to save a file.'],
+];
+const instructions = steps.map(([title, body]) =>
+  `<li><h3>${title}</h3><p>${body}</p></li>`
+).join('');
+
+function help(bot) {
+  const topics = [
+    ['Where do I get a direct link?', 'On the file host, press and hold the download button or right-click it and copy its link. Test it in a private tab. The download should start without a login, a preview page or a countdown. Cancel the download once it starts.'],
+    ['Which archives can I open?', 'Use ZIP (Store or Deflate), plain TAR, or a RAR or 7z archive made in Store mode. Store means the files were packed without compression. Password-protected entries are skipped.'],
+    ['How do I open several parts?', `Paste all the links at once, one per line, or choose Add part for each extra link. Check the order, then select Open archive. Use up to ${MAX_LINKS} parts of the same archive. Open unrelated archives separately.`],
+    ['What if the ZIP is on my device?', 'Choose <a href="/local">Open a saved ZIP</a> and select your file. Your browser reads uncompressed entries on this device. Nothing is uploaded. Use an archive app to extract compressed or encrypted entries first.'],
+    ['Why can I download a file but not play it?', 'The host has to let CF Stream request small sections of the file. Some hosts only allow a full download or block other websites. If the link has expired, copy a new one. With a compressed ZIP video, playback starts at the beginning. Save that video to skip ahead.'],
+    ['How do I change audio or turn on subtitles?', 'Start a video and choose a language under Audio or Subtitles below it. If a track is missing, change Player to Movi. To turn subtitles off, choose Off.'],
+    ['How do I add my own subtitles?', 'Choose Add subtitles and select an SRT, VTT, ASS or SSA file on your device (up to 2 MB and 10,000 cues). It stays on this device. If the file is in the archive, find it with Search files, then choose it under Subtitles. Use −0.5 s to show the text earlier or +0.5 s to show it later.'],
+    ['What if I get a blank screen or no sound?', 'Switch between Browser and Movi under Player. Some devices can’t decode every video or audio format. If available, use External player to open the stream in a media app. You can also download the video and play it in VLC.'],
+    ['Can I share one video?', `A CF Stream link gives access to the whole archive, even if it opens a particular video. Only share it with people who should see all the files. Links last up to ${LINK_HOURS} hours and can end sooner if the host link expires.`],
+  ];
+  if (bot) topics.push(['How do I use Telegram?', 'Send a download link to the <a href="/connect">Telegram bot</a> and choose Browse files. For a split archive, send /parts and reply with the links in order, one per line.']);
+  return `<p>An archive bundles several files into one download. CF Stream reads the list of files inside so you can open just the one you need.</p>
+    <ol class="steps">${instructions}</ol>
+    <h3>Common questions</h3>
+    ${topics.map(([question, answer]) => `<details><summary>${question}${icon('plus')}</summary><p>${answer}</p></details>`).join('')}`;
+}
 
 function layout(title, content, bot, landing = false) {
   return `<!doctype html>
@@ -61,7 +80,7 @@ function layout(title, content, bot, landing = false) {
       <a class="brand" href="/">${icon('stream')}CF Stream</a>
       <div class="nav">
         <button data-dialog="recent" aria-label="Recent archives" title="Recent archives">${icon('clock-counter-clockwise')}<span>Recent</span></button>
-        <button data-dialog="guide" aria-label="Help" title="Help">${icon('question')}<span>Help</span></button>
+        <button data-dialog="guide" aria-label="Guide" title="Guide">${icon('book-open')}<span>Guide</span></button>
         <button id="theme" class="square" aria-label="Dark mode" title="Change theme">${icon('moon')}${icon('sun')}</button>
         ${bot ? `<a class="telegram" href="/connect" aria-label="Open Telegram bot" title="Open Telegram bot">${icon('telegram-logo-fill')}<span>Telegram</span></a>` : ''}
       </div>
@@ -72,59 +91,57 @@ function layout(title, content, bot, landing = false) {
     <span>${icon('clock')} Links last up to ${LINK_HOURS} hours</span>
     <button data-dialog="privacy">${icon('lock-simple')} Privacy</button>
   </footer>
-  ${dialog('guide', 'Help', help)}
+  ${dialog('guide', 'Using CF Stream', help(bot))}
   ${dialogs}
 </body>
 </html>`;
 }
 
+// A short waveform responds to focus and to the time spent opening a link.
+const peaks = [6,10,5,14,20,12,8,15,24,17,32,19,15,10,24,36,27,16,32,52,40,23,35,18,27,48,66,46,24,42,30,20,10,26,17,8];
+const signal = peaks.map((h, i) => `<i style="--h:${h}%;--i:${i}"></i>`).join('');
+
 export function home(bot) {
   return layout(
-    'Stream from archives',
+    'Open an archive',
     `<main id="main" class="shell opener">
-      <div class="intro">
-        <h1>Stream from<br>archives<span>.</span></h1>
-        <p>Play videos or save individual files without downloading the whole archive.</p>
-        <ul class="formats" aria-label="Supported archive formats">
-          ${['ZIP', 'RAR', '7z', 'TAR'].map((format) => `<li>${format}</li>`).join('')}
-        </ul>
-      </div>
-      <form id="open" data-max="${MAX_LINKS}" autocomplete="off" novalidate>
-        <div class="mode" role="group" aria-label="Archive type">
-          <label>
-            <input type="radio" name="mode" value="single" checked>
-            ${icon('link-simple')} Single link
-          </label>
-          <label>
-            <input type="radio" name="mode" value="split" id="split">
-            ${icon('stack')} Split archive
-          </label>
-        </div>
-        <div class="entry">
-          <div class="field-title bar">
-            <label for="source">Direct download link</label>
-            <label for="parts">Download links</label>
-            <span id="part-count" hidden></span>
+      <section class="entry" aria-labelledby="heading">
+        <div class="signal" aria-hidden="true"><div>${signal}</div>${icon('play-fill')}<div>${signal}</div></div>
+        <h1 id="heading">Archive player</h1>
+        <p>Stream a video or download a single file from an archive.</p>
+        <form id="open" data-max="${MAX_LINKS}" autocomplete="off" novalidate>
+          <div id="part-info" class="bar" hidden>
+            <span>Split archive</span><span id="part-count" role="status"></span>
           </div>
-          <div class="field">
-            <input id="source" type="url" placeholder="https://" aria-label="Direct archive link"
-              inputmode="url" autocapitalize="none" spellcheck="false" aria-describedby="feedback">
-            <textarea id="parts" rows="3" placeholder="One link per line, in order" aria-label="Archive part links"
-              autocapitalize="none" spellcheck="false" aria-describedby="part-count feedback" hidden></textarea>
-            <button id="paste" type="button" title="Paste from clipboard" aria-label="Paste from clipboard">${icon('clipboard')} Paste</button>
-            <button id="erase" type="button" class="square" aria-label="Clear links" hidden>${icon('x')}</button>
+          <div class="composer">
+            <div id="links">
+              <div class="field">
+                ${icon('link-simple')}<span class="number" aria-hidden="true"></span>
+                <input id="source" type="url" placeholder="Paste a direct download link" aria-label="Direct archive link"
+                  inputmode="url" autocapitalize="none" spellcheck="false" aria-describedby="feedback">
+                <button class="paste" type="button" title="Paste from clipboard" aria-label="Paste from clipboard">${icon('clipboard')}<span>Paste</span></button>
+                <button class="erase square" type="button" aria-label="Clear link" hidden>${icon('x')}</button>
+              </div>
+            </div>
+            <button id="submit" class="primary" type="submit">
+              <span>Open archive</span>${icon('arrow-right')}${icon('spinner-gap')}
+            </button>
           </div>
           <div id="feedback" role="alert"></div>
-          <a class="local-link" id="fallback" hidden href="/local">${icon('folder-open')} Open a saved ZIP instead</a>
-          <button id="submit" class="primary" type="submit">
-            <span>Open archive</span>${icon('arrow-right')}${icon('spinner-gap')}
-          </button>
-          <button class="requirements" data-dialog="guide" data-requirements type="button">
-            ${icon('info')} Which links work?
-          </button>
+          <div class="bar extras">
+            <button id="add" type="button" title="Add a link for the next part of a split archive">${icon('plus')} Add part</button>
+            <a class="local-link" href="/local">${icon('folder-open')} Open a saved ZIP</a>
+          </div>
           <noscript>Enable JavaScript to open an archive.</noscript>
+        </form>
+      </section>
+      <section class="walkthrough" aria-labelledby="instructions">
+        <div class="bar">
+          <h2 id="instructions">How it works</h2>
+          <button data-dialog="guide">Full guide ${icon('arrow-up-right')}</button>
         </div>
-      </form>
+        <ol class="steps">${instructions}</ol>
+      </section>
     </main>`,
     bot,
     true,
@@ -138,13 +155,23 @@ const player = `
     </div>
     <div id="screen"></div>
     <div class="diagnosis"><p id="playerstatus" role="status"></p><button id="resume" class="secondary" hidden>Retry playback</button></div>
-    <div class="tools actions">
-      <a id="savedl" class="secondary" download>${icon('download-simple')} Download</a>
-      <a id="external" class="secondary">${icon('arrow-square-out')} External player</a>
-      <button id="engine">Compatibility player</button>
+    <div class="tracks">
+      <label><span>${icon('monitor-play')} Player</span>
+        <select id="engine"><option value="native">Browser</option><option value="movi">Movi</option></select>
+      </label>
+      <label><span>${icon('speaker-high')} Audio</span><select id="audio"></select></label>
+      <label><span>${icon('subtitles')} Subtitles</span><select id="captions"></select></label>
+      <button class="secondary" id="subadd">${icon('plus')} Add subtitles</button>
+      <input hidden type="file" id="subs" accept=".srt,.vtt,.ass,.ssa">
     </div>
-    <details>
-      <summary>Player settings &amp; links</summary>
+    <p id="trackstatus" role="status"></p>
+    <div id="timing" hidden>
+      <span>Subtitle timing</span>
+      <button id="earlier" aria-label="Subtitles half a second earlier">−0.5 s</button>
+      <output id="delay">0.0 s</output>
+      <button id="later" aria-label="Subtitles half a second later">+0.5 s</button>
+    </div>
+    <div class="tools actions">
       <div class="tools" id="options">
         <label>Screen <select id="fit">
           <option value="contain">Fit</option><option value="cover">Crop</option><option value="fill">Stretch</option>
@@ -152,20 +179,14 @@ const player = `
         <label>Speed <select id="speed">
           <option>0.75</option><option selected>1</option><option>1.25</option><option>1.5</option><option>2</option>
         </select></label>
-        <button id="subadd">Load subtitles</button>
-        <input hidden type="file" id="subs" accept=".srt,.vtt,.ass,.ssa">
-        <button id="suboff">Clear subtitles</button>
-        <div>
-          <button id="earlier" aria-label="Subtitles half a second earlier">−0.5 s</button>
-          <output id="delay">0.0 s</output>
-          <button id="later" aria-label="Subtitles half a second later">+0.5 s</button>
-        </div>
       </div>
-      <div class="tools">
-        <button id="copy">${icon('copy')} Copy stream link</button>
-        <button id="copydl">${icon('copy')} Copy download link</button>
-      </div>
-    </details>
+      <a id="savedl" class="secondary" download>${icon('download-simple')} Download</a>
+      <a id="external" class="secondary">${icon('arrow-square-out')} External player</a>
+    </div>
+    <div class="tools">
+      <button id="copy">${icon('copy')} Copy stream link</button>
+      <button id="copydl">${icon('copy')} Copy download link</button>
+    </div>
   </section>`;
 
 const chooser = `

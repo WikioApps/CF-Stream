@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import { runInNewContext } from 'node:vm';
 import { crc32, deflateRawSync, inflateRawSync } from 'node:zlib';
 import { Miniflare, Response, convertV4MiniflareOptions } from 'miniflare';
 import { webhookSecret } from '../src/webhook.js';
@@ -142,6 +143,50 @@ test('the opener and archive browser use local icons without decorative images',
   assert.doesNotMatch(markup, /<img\b|<picture\b|as="image"/);
   assert.doesNotMatch(readFileSync('public/assets/style.css', 'utf8'), /url\([^)]*\.(webp|png|jpe?g)/);
   assert.match(home(false), /data-dialog="guide"/);
+});
+
+test('the browser preserves signed links and decodes local subtitle text', () => {
+  const { pastedLink, parseSubs } = browserHelpers();
+  assert.equal(pastedLink('[download](' + escaped + ')'), plain);
+  for (const [name, track] of [
+    ['a.srt', '1\r\n00:00:01,200 --> 00:00:04,000\r\n<i>Hello</i>\r\nworld'],
+    ['a.vtt', 'WEBVTT\n\n00:01.200 --> 00:04.000 align:start\nHello\nworld'],
+    ['a.ass', '[Events]\nFormat: Start, End, Text\nDialogue: 0:00:01.20,0:00:04.00,{\\i1}Hello\\Nworld'],
+    ['a.ssa', '[Events]\nDialogue: Marked=0,0:00:01.20,0:00:04.00,Default,,0,0,0,,Hello\\Nworld'],
+  ]) {
+    const cues = parseSubs(track, name);
+    assert.equal(cues.length, 1, name);
+    assert.deepEqual({ ...cues[0] }, { s: 1.2, e: 4, t: 'Hello\nworld' });
+  }
+  assert.equal(parseSubs('00:04.000 --> 00:01.000\nBackwards', 'invalid.vtt').length, 0);
+});
+
+function browserHelpers() {
+  const context = { document: { addEventListener() {} }, TextDecoder };
+  runInNewContext(readFileSync('public/assets/browser.js', 'utf8'), context);
+  return context;
+}
+
+test('track controls distinguish alternate audio and decode length-prefixed MP4 captions', () => {
+  const { trackLabels, timedText } = browserHelpers();
+  const tracks = ['SoundHandler', 'AudioHandler', 'Commentary'].map((label) => ({ language: 'eng', label }));
+  assert.deepEqual([...trackLabels(tracks)], ['English · 1', 'English · 2', 'English · Commentary']);
+  let decoder;
+  const cues = [];
+  const player = {
+    getSubtitleTracks: () => [{ codec: 'mov_text' }],
+    videoRenderer: { setSubtitleCues: (batch) => cues.push(...batch) },
+  };
+  timedText({ player, setSubtitleRenderer: (value) => (decoder = value) });
+  for (const data of [
+    Buffer.from([0, 9, 65]), // Incomplete packet
+    Buffer.from([0, 2, 72, 105, 0, 0]), // Text followed by style bytes
+    Buffer.from([0, 4, 0xfe, 0xff, 0x65, 0xe5]),
+  ]) decoder.pushPacket({ data, timestamp: 2, duration: 3 });
+  assert.deepEqual(cues.map((cue) => ({ ...cue })), [
+    { start: 2, end: 5, text: 'Hi' },
+    { start: 2, end: 5, text: '日' },
+  ]);
 });
 
 test('ZIP padding has a limit, preserves comments and rejects unrelated trailing data', () => {

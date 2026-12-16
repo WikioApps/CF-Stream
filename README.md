@@ -11,7 +11,7 @@ npm ci
 npm run dev
 ```
 
-Open the address printed in the terminal. Choose **Single link** or **Split archive**. Pasting several lines switches to split mode. Run `npm test` to build the production Worker and exercise it in Miniflare with local SQLite storage and simulated file and Telegram services.
+Open the address printed in the terminal. Paste a direct link and select **Open archive**. For a split archive, use **Add part** or paste the links together in order, one per line. Select **Full guide** for the walkthrough and troubleshooting. Run `npm test` to build the production Worker and exercise it in Miniflare with local SQLite storage and simulated file and Telegram services.
 
 ## Deploy to Cloudflare
 
@@ -44,9 +44,16 @@ The host must serve HTTP byte ranges without requiring cookies or sign-in. Plain
 
 ZIP Deflate entries play from the beginning. The browser reads only the selected entry, checks its size and CRC, and can save the extracted file. Seeking, external player links and playback resume require **Store** mode. Deflate needs service workers and gzip decompression support. Entries over 4 GiB or with unusually high expansion ratios are skipped.
 
-For public Pixeldrain ZIPs, the browser checks the official API directly. The host may restrict playback or third-party downloads. If you can download the archive, use **Help → Open a saved ZIP** or visit `/local`. Local mode reads stored ZIP entries from your device without an upload or a share link. Extract compressed or encrypted local files with an archive app.
+For public Pixeldrain ZIPs, the browser checks the official API directly. The host may restrict playback or third-party downloads. If you can download the archive, use **Open a saved ZIP** or visit `/local`. Local mode reads stored ZIP entries from your device without an upload or a share link. Extract compressed or encrypted local files with an archive app.
 
-The standard player supports seeking, playback speed, screen fit and local SRT, VTT, ASS and SSA subtitles. Try the compatibility player for additional codecs, or open the stream in an external player.
+## Watching videos
+
+1. Select **Play** beside the file. **Browser** uses the device’s own media controls. Switch to **Movi** under **Player** for more codecs and embedded tracks. Seekable files keep their position when switching players. Compressed ZIP videos restart.
+2. Use **Audio** and **Subtitles** below the video. If the browser hides tracks, choose **Find tracks in Movi…**. Available languages depend on the file. Movi supports embedded text such as SubRip in MKV and timed text in MP4. Some codecs still need an external player.
+3. For a separate subtitle file in the archive, locate it with **Search files** or **Load more files**, then select it under **Subtitles → From archive**. Only the selected file is fetched.
+4. **Add subtitles** reads a file on your device without uploading it. SRT, WebVTT, ASS and SSA files are displayed as plain text, up to 2 MB or 10,000 cues. Adjust the timing of added files in half-second steps. Choose **Off** to hide them. Opening another video clears the added track.
+
+## Sharing and privacy
 
 Signed links last up to 12 hours and survive routine deployments. For presigned R2 and S3 links the earliest host deadline takes precedence. Resubmitting a CF Stream link keeps its original expiry. Share links only with people you trust to browse the entire archive.
 
