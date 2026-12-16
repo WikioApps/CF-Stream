@@ -1,18 +1,21 @@
-import { ScanLimit, decodeName } from './layout.js';
-import { MB, dvOf, u8str } from '../util.js';
+import { ScanLimit, decodeName } from '../origin.js';
+import { MB, Problem, dvOf, u8str } from '../util.js';
+
+const damagedHeader = () =>
+  new Problem(422, 'The RAR index is damaged. Check that every part is present.');
 
 function rarVint(b, p) {
   let v = 0,
     mul = 1;
   for (let i = 0; i < 10; i++) {
-    if (p + i >= b.length) throw new Error('Damaged RAR header.');
+    if (p + i >= b.length) throw damagedHeader();
     const x = b[p + i];
     v += (x & 0x7f) * mul;
-    if (!Number.isSafeInteger(v)) throw new Error('Invalid RAR offset.');
+    if (!Number.isSafeInteger(v)) throw damagedHeader();
     if (!(x & 0x80)) return [v, i + 1];
     mul *= 128;
   }
-  throw new Error('Damaged RAR header.');
+  throw damagedHeader();
 }
 
 function rar4Name(raw, unicode) {
@@ -63,19 +66,24 @@ function rar4Name(raw, unicode) {
 
 function rarAdd(st, name, info, dataStart, dataSize) {
   let e = info.before ? st.open.get(name) : null;
-  if (info.before && !e) throw new Error('A RAR part is missing, or the parts are in the wrong order.');
+  if (info.before && !e)
+    throw new Problem(422, 'A RAR part is missing, or the parts are in the wrong order.');
   if (!e) {
     e = { method: info.method, encrypted: info.encrypted, chunks: [] };
+    if (st.list.length >= 20_000) throw new Problem(422, 'This RAR archive has too many entries.');
     st.list.push([name, e]);
-    st.open.set(name, e);
   }
+  if (info.after) st.open.set(name, e);
+  else st.open.delete(name);
+  if (e.method !== info.method || e.encrypted !== info.encrypted) throw damagedHeader();
   e.crc = info.crc;
   e.expected = info.expected;
   e.unfinished = info.after;
   if (dataSize > 0) e.chunks.push([dataStart, dataSize]);
+  if (e.chunks.length > st.maxParts) throw damagedHeader();
 }
 
-const RAR_LOCKED = 'This RAR archive has encrypted headers (password). Not supported.';
+const RAR_LOCKED = 'This RAR file is password protected. Use an unencrypted archive.';
 
 async function rarVolume(rd, vs, ve, v5, st) {
   let pos = vs + (v5 ? 8 : 7);
@@ -85,7 +93,7 @@ async function rarVolume(rd, vs, ve, v5, st) {
       if (first.length < 7) break;
       const [hs, n] = rarVint(first, 4);
       const headEnd = 4 + n + hs;
-      if (hs < 2 || hs > MB) throw new Error('Damaged RAR header.');
+      if (hs < 2 || hs > MB) throw damagedHeader();
       const hdr = await rd.read(pos, headEnd);
       if (hdr.length < headEnd) break;
       let p = 4 + n;
@@ -99,7 +107,7 @@ async function rarVolume(rd, vs, ve, v5, st) {
       const extra = flags & 1 ? next() : 0;
       const dataSize = flags & 2 ? next() : 0;
       const start = pos + headEnd;
-      if (type === 4) throw new Error(RAR_LOCKED);
+      if (type === 4) throw new Problem(422, RAR_LOCKED);
       if (type === 5) break;
       if (type === 2) {
         const fflags = next(),
@@ -114,12 +122,13 @@ async function rarVolume(rd, vs, ve, v5, st) {
         const comp = next();
         next(); // host system
         const nlen = next();
+        if (p + nlen > headEnd - extra) throw damagedHeader();
         const name = u8str(hdr.subarray(p, p + nlen));
         let encrypted = false;
         for (p = headEnd - extra; p < headEnd;) {
           const rs = next(),
             rstart = p;
-          if (rs < 1 || rstart + rs > headEnd) throw new Error('Invalid RAR record.');
+          if (rs < 1 || rstart + rs > headEnd) throw damagedHeader();
           if (next() === 1) encrypted = true;
           p = rstart + rs;
         }
@@ -146,7 +155,7 @@ async function rarVolume(rd, vs, ve, v5, st) {
         flags = h0[3] | (h0[4] << 8),
         hsize = h0[5] | (h0[6] << 8);
       if (type === 0x7b || hsize < 7) break;
-      if (type === 0x73 && flags & 0x80) throw new Error(RAR_LOCKED);
+      if (type === 0x73 && flags & 0x80) throw new Problem(422, RAR_LOCKED);
       const hb = await rd.read(pos, hsize);
       if (hb.length < hsize) break;
       const dv = dvOf(hb);
@@ -163,6 +172,7 @@ async function rarVolume(rd, vs, ve, v5, st) {
           o = 40;
         }
         if ((flags & 0xe0) !== 0xe0) {
+          if (o + nlen > hsize) throw damagedHeader();
           const name = rar4Name(hb.subarray(o, o + nlen), !!(flags & 0x200));
           rarAdd(
             st,
@@ -189,7 +199,7 @@ export async function scanRar(parts, sizes, rd, total, v5) {
   const base = [0];
   sizes.forEach((s, i) => base.push(base[i] + s));
   let volumes = [[0, total]];
-  const st = { list: [], open: new Map() };
+  const st = { list: [], open: new Map(), maxParts: parts.length };
   let truncated = false;
   try {
     // A RAR signature at the next part distinguishes volumes from raw byte splits.

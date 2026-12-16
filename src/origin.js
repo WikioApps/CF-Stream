@@ -1,5 +1,7 @@
 import { MB, Problem, sleep, sourceUrl } from './util.js';
 
+const CHANGED = 'The source file changed. Reopen the archive to refresh the file list.';
+
 function upstreamError(status) {
   if ([401, 403, 404, 410].includes(status))
     return new Problem(
@@ -12,8 +14,7 @@ function upstreamError(status) {
       'This host serves the whole file. Use a direct link that supports byte ranges.',
     );
   if (status === 429) return new Problem(429, 'The file host is busy. Please try again in a moment.');
-  if (status === 416)
-    return new Problem(409, 'The source file has changed. Reopen the archive to refresh its file list.');
+  if (status === 416 || status === 412) return new Problem(409, CHANGED);
   return new Problem(502, 'The file host did not send the requested bytes. Please try again.');
 }
 
@@ -39,7 +40,10 @@ async function openRange(input, start, end, signal, expected) {
       const target = res.headers.get('Location');
       await res.body?.cancel();
       if (!target) break;
-      url = sourceUrl(new URL(target, url).href);
+      const next = new URL(target, url);
+      if (url.startsWith('https:') && next.protocol === 'http:')
+        throw new Problem(422, 'The source redirects to an insecure link. Use a direct HTTPS link.');
+      url = sourceUrl(next.href);
       continue;
     }
     if (res.status !== 206) {
@@ -52,21 +56,11 @@ async function openRange(input, start, end, signal, expected) {
     const etag = res.headers.get('ETag'),
       modified = res.headers.get('Last-Modified');
     if (
-      expected &&
-      (size !== expected.size ||
-        (expected.etag && etag !== expected.etag) ||
-        (expected.modified && modified !== expected.modified))
-    ) {
-      await res.body?.cancel();
-      throw new Problem(
-        409,
-        'The source file has changed. Reopen the archive to refresh its file list.',
-      );
-    }
-    if (
       !match ||
       !Number.isSafeInteger(size) ||
       size <= 0 ||
+      etag?.length > 4096 ||
+      modified?.length > 128 ||
       Number(match[1]) !== start ||
       Number(match[2]) !== start + length - 1 ||
       length <= 0 ||
@@ -77,12 +71,21 @@ async function openRange(input, start, end, signal, expected) {
       await res.body?.cancel();
       throw new Problem(422, 'This host returned an incorrect byte range. Try another direct link.');
     }
+    if (
+      expected &&
+      (size !== expected.size ||
+        (expected.etag && etag !== expected.etag) ||
+        (expected.modified && modified !== expected.modified))
+    ) {
+      await res.body?.cancel();
+      throw new Problem(409, CHANGED);
+    }
     return res;
   }
   throw new Problem(422, 'The source redirects too many times. Use its final download link.');
 }
 
-export async function rangeFetch(url, start, end, signal, expected) {
+async function rangeFetch(url, start, end, signal, expected) {
   try {
     return await openRange(url, start, end, signal, expected);
   } catch (error) {
@@ -92,7 +95,22 @@ export async function rangeFetch(url, start, end, signal, expected) {
   }
 }
 
-export async function readBytes(res, expected) {
+// Limit metadata reads through the last byte. Media transfers have their own client signal.
+export async function readPart(url, start, end, identity, deadline) {
+  const timeout = AbortSignal.timeout(15_000);
+  const signal = deadline ? AbortSignal.any([deadline, timeout]) : timeout;
+  try {
+    const response = await rangeFetch(url, start, end, signal, identity);
+    const size = Number(response.headers.get('Content-Range').split('/')[1]);
+    const bytes = await readBytes(response, Math.min(end + 1, size) - start);
+    return { bytes, size, headers: response.headers };
+  } catch (error) {
+    if (signal.aborted) throw new Problem(504, 'The file host took too long. Try again.');
+    throw error;
+  }
+}
+
+async function readBytes(res, expected) {
   const reader = res.body.getReader(),
     bytes = new Uint8Array(expected);
   let offset = 0;
@@ -112,27 +130,25 @@ export async function readBytes(res, expected) {
   if (offset !== expected) throw new Problem(502, 'The transfer stopped early. Please try again.');
   return bytes;
 }
-export async function inspectParts(parts) {
+export async function inspectParts(parts, signal) {
   const info = await Promise.all(
     parts.map(async (url) => {
-      const res = await rangeFetch(url, 0, 1023);
-      const size = Number(res.headers.get('Content-Range').split('/')[1]);
-      const head = await readBytes(res, Math.min(size, 1024));
+      const { bytes: head, headers, size } = await readPart(url, 0, 1023, null, signal);
       return [
         url,
         {
           head,
           size,
-          disposition: res.headers.get('Content-Disposition') || '',
-          etag: res.headers.get('ETag'),
-          modified: res.headers.get('Last-Modified'),
+          disposition: headers.get('Content-Disposition')?.slice(0, 4096) || '',
+          etag: headers.get('ETag'),
+          modified: headers.get('Last-Modified'),
         },
       ];
     }),
   );
   return new Map(info);
 }
-export function segments(parts, sizes, start, end) {
+function segments(parts, sizes, start, end) {
   const out = [];
   let offset = 0;
   for (let i = 0; i < parts.length; i++) {
@@ -144,7 +160,8 @@ export function segments(parts, sizes, start, end) {
   }
   return out;
 }
-export async function vget(parts, sizes, start, end) {
+// Read a bounded inclusive byte range, spanning physical volumes if necessary.
+export async function readSpan({ parts, sizes, identities, signal }, start, end) {
   const size = end - start + 1;
   if (
     !Number.isSafeInteger(start) ||
@@ -156,9 +173,10 @@ export async function vget(parts, sizes, start, end) {
   )
     throw new Problem(422, 'The archive contains an invalid or oversized file header.');
   const chunks = await Promise.all(
-    segments(parts, sizes, start, end).map(async ([url, a, b]) =>
-      readBytes(await rangeFetch(url, a, b), b - a + 1),
-    ),
+    segments(parts, sizes, start, end).map(async ([url, a, b, index]) => {
+      const { bytes } = await readPart(url, a, b, identities[index], signal);
+      return bytes;
+    }),
   );
   if (chunks.length === 1) return chunks[0];
   const bytes = new Uint8Array(size);
@@ -169,6 +187,57 @@ export async function vget(parts, sizes, start, end) {
   }
   if (pos !== size) throw new Problem(422, 'A part of this archive is missing.');
   return bytes;
+}
+
+export function decodeName(raw, flags, unicodePath) {
+  if (flags & 0x800) return new TextDecoder().decode(raw);
+  if (unicodePath) return new TextDecoder().decode(unicodePath);
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(raw);
+  } catch {
+    return new TextDecoder('windows-1252').decode(raw);
+  }
+}
+
+export class ScanLimit extends Error {}
+
+const scanBudget = (nParts) => Math.max(6, 32 - 2 * nParts);
+
+export function makeReader(source) {
+  const { parts, sizes, total } = source;
+  let win = null,
+    used = 0;
+  const max = scanBudget(parts.length);
+  return {
+    async read(off, len) {
+      len = Math.min(len, total - off);
+      if (len <= 0) return new Uint8Array(0);
+      if (win && off >= win.s && off + len <= win.s + win.b.length)
+        return win.b.subarray(off - win.s, off - win.s + len);
+      const want = Math.min(Math.max(len, 8192), total - off);
+      const n = segments(parts, sizes, off, off + want - 1).length;
+      if (used + n > max) throw new ScanLimit('scan limit');
+      used += n;
+      const b = await readSpan(source, off, off + want - 1);
+      win = { s: off, b };
+      return b.subarray(0, len);
+    },
+  };
+}
+
+export function entrySegments(parts, sizes, en, start, end) {
+  if (!en.chunks) {
+    return segments(parts, sizes, en.data + start, en.data + end);
+  }
+  const segs = [];
+  let at = 0;
+  for (const [off, len] of en.chunks) {
+    const a = Math.max(start, at),
+      b = Math.min(end, at + len - 1);
+    if (a <= b) segs.push(...segments(parts, sizes, off + a - at, off + b - at));
+    at += len;
+  }
+  return segs;
 }
 
 export async function mediaBody(parts, identities, length, request, ctx) {

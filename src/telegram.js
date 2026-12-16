@@ -1,259 +1,234 @@
-import { admin, callback } from './admin.js';
-import { botName, edit, help, notifyOwners, send, welcome, webButton } from './bot-api.js';
-import { ticket } from './access.js';
-import { botToken, desk, MAX_LINKS, owners, room } from './config.js';
-import { nameFromUrl } from './archives/parts.js';
-import { enc, html, leaf, Problem, sourceUrl } from './util.js';
-import { webhookSecret } from './webhook.js';
+import { attachArchive } from './access.js';
+import { nameFromUrl } from './archives/index.js';
+import { botToken, desk, MAX_LINKS } from './config.js';
+import { enc, leaf, Problem, sourceUrl } from './util.js';
+import { botName, telegram, webhookSecret } from './webhook.js';
+
+const commands = new Set(['start', 'help', 'open', 'parts']);
+const md = (text) => String(text).replace(/[\\_*\[\]()~`>#+\-=|{}.!]/g, '\\$&');
+const link = (text, url, style) => ({ text, url, style });
+const card = (text, ...rows) => ({
+  text,
+  parse_mode: 'MarkdownV2',
+  link_preview_options: { is_disabled: true },
+  reply_markup: { inline_keyboard: rows },
+});
+
+function send(env, msg, content) {
+  const payload = { chat_id: msg.chat.id, ...content };
+  if (msg.chat.type !== 'private') {
+    payload.reply_parameters = { message_id: msg.message_id, allow_sending_without_reply: true };
+    if (msg.is_topic_message && msg.message_thread_id)
+      payload.message_thread_id = msg.message_thread_id;
+  }
+  return telegram(env, 'sendMessage', payload);
+}
+
+function edit(env, msg, content) {
+  return telegram(env, 'editMessageText', {
+    chat_id: msg.chat.id,
+    message_id: msg.message_id,
+    ...content,
+  });
+}
+
+function guide(base, group, help) {
+  const sample = link('Open sample', base + '/demo', 'primary');
+  const instruction = group
+    ? 'Reply to an archive link with /open.'
+    : 'Send a direct link to a ZIP, 7z, RAR or TAR file.';
+  if (!help)
+    return card(
+      '*CF Stream*\n\n' +
+        md(instruction) +
+        '\n' +
+        md('Play a video or download a file without saving the whole archive.'),
+      [sample, { text: 'How it works', callback_data: 'help' }],
+    );
+  return card(
+    '*Opening links*\n' +
+      md(
+        group
+          ? 'Use /open followed by up to ' + MAX_LINKS + ' links.'
+          : 'Send up to ' + MAX_LINKS + ' links together, or reply to a link with /open.',
+      ) +
+      '\n\n*One split archive*\n' +
+      md('Send all the links in order, in one message.') +
+      '\n`/parts link1 link2`' +
+      '\n\n*Supported files*\n' +
+      md(
+        'Use plain TAR or unencrypted files stored without compression in ZIP, RAR or 7z. The host must support byte ranges.',
+      ),
+    [{ text: 'Back', callback_data: 'start' }, sample],
+  );
+}
 
 function messageLinks(msg) {
   if (!msg) return [];
-  const text = msg.text || msg.caption || '',
-    entities = msg.entities || msg.caption_entities || [];
-  const found = entities.flatMap((e) =>
-    e.type === 'text_link'
-      ? [e.url]
-      : e.type === 'url'
-        ? [text.slice(e.offset, e.offset + e.length)]
-        : [],
+  const text = msg.text || msg.caption || '';
+  const links = [];
+  for (const entity of msg.entities || msg.caption_entities || []) {
+    if (entity.type === 'text_link') links.push(entity.url);
+    if (entity.type === 'url') links.push(text.slice(entity.offset, entity.offset + entity.length));
+  }
+  if (links.length) return links;
+  return (text.match(/https?:\/\/[^\s<>]+/gi) || []).map((s) => s.replace(/[.,;]+$/, ''));
+}
+
+function label(name, max = 100) {
+  const chars = [
+    ...leaf(name || 'Archive')
+      .replace(/[\u202a-\u202e\u2066-\u2069]/g, '')
+      .trim(),
+  ];
+  if (chars.length > max) chars.splice(max - 10, chars.length - max + 1, '…');
+  return chars.join('') || 'Archive';
+}
+
+function size(bytes) {
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let i = 0;
+  while (bytes >= 1024 && i < units.length - 1) {
+    bytes /= 1024;
+    i++;
+  }
+  return (i ? bytes.toFixed(1) : bytes) + ' ' + units[i];
+}
+
+function expiry(timestamp) {
+  // Telegram renders the date in the reader's time zone. Older clients get UTC.
+  const utc = new Date(timestamp * 1000).toUTCString().slice(5, 22) + ' UTC';
+  return 'Expires ![' + utc + '](tg://time?unix=' + timestamp + '&format=dt)';
+}
+
+function fileActions(url, name) {
+  const player = new URL(url);
+  player.searchParams.set('file', name);
+  const download = new URL(player);
+  download.pathname = '/download/' + encodeURIComponent(leaf(name));
+  if (download.href.length > 1800) return [];
+  if (/\.(mp4|m4v|mkv|webm|mov|ogv)$/i.test(name))
+    return [link('Play', player.href, 'primary'), link('Download', download.href)];
+  return [link('Download', download.href, 'primary')];
+}
+
+function archiveCard(item, index) {
+  const title = '*' + md(label(index?.title || item.name)) + '*\n';
+  if (index?.error) {
+    const error = title + md(index.error);
+    return index.status >= 500
+      ? card(error, [link('Try again', item.url, 'primary')])
+      : card(error);
+  }
+  if (index?.count === 0) {
+    const reason =
+      index.skipped || index.partial
+        ? 'No files could be opened. Use an unencrypted archive with compression set to Store.'
+        : 'This archive is empty.';
+    return card(title + md(reason));
+  }
+
+  const file = index?.count === 1 && !index.partial && index.files[0]?.name;
+  const actions = file ? fileActions(item.url, file) : [];
+  const browse = actions.length
+    ? link('View archive', item.url)
+    : link('Browse files', item.url, 'primary');
+  const rows = [[browse]];
+  if (item.url.length <= 256) rows[0].push({ text: 'Copy link', copy_text: { text: item.url } });
+  if (actions.length) rows.unshift(actions);
+
+  let summary = '';
+  if (index) {
+    const details = [
+      file ? label(file) : index.count + (index.count === 1 ? ' file' : ' files'),
+      size(index.total),
+    ];
+    if (index.skipped) details.push(index.skipped + ' skipped');
+    if (index.partial) details.push('Partial list');
+    summary = md(details.join(' · ')) + '\n';
+  }
+  return card(title + summary + expiry(item.expires), ...rows);
+}
+
+async function publish(env, ctx, msg, base, sets) {
+  const items = await Promise.all(
+    sets.map(async (parts) => {
+      const archive = await attachArchive(env, parts);
+      return { ...archive, name: nameFromUrl(parts[0]), url: base + archive.url };
+    }),
   );
-  if (!found.length)
-    found.push(...(text.match(/https?:\/\/[^\s<>]+/gi) || []).map((s) => s.replace(/[.,;]+$/, '')));
-  return found;
-}
-function resultCard(items, base, details, index) {
-  const rows = [],
-    single = items.length === 1,
-    first = items[0];
-  let text = single
-    ? '<b>' + html(first.name) + '</b>'
-    : '<b>' + items.length + ' archives ready to open</b>';
-  if (single && index?.error) text += '\n' + html(index.error);
-  else if (single && index)
-    text +=
-      '\n' +
-      index.count +
-      ' available ' +
-      (index.count === 1 ? 'file' : 'files') +
-      (index.skipped ? ' · ' + index.skipped + ' unavailable' : '') +
-      (index.partial ? ' · partial list' : '') +
-      '.';
-  else text += single ? '\nOpen the archive to choose a file.' : '\nChoose an archive below.';
-  for (const [i, item] of items.entries()) {
-    const link = base + '/archive?' + item.query;
-    rows.push([webButton(single ? 'Open archive' : i + 1 + '. ' + item.name.slice(0, 38), link)]);
-    if (single && index?.files?.length)
-      for (const f of index.files.slice(0, details ? 5 : 1)) {
-        const link =
-          base +
-          '/download/' +
-          encodeURIComponent(leaf(f.name)) +
-          '?file=' +
-          encodeURIComponent(f.name) +
-          '&' +
-          item.query;
-        if (link.length <= 1800) rows.push([webButton('Download ' + leaf(f.name).slice(0, 42), link)]);
-      }
-  }
-  text +=
-    '\nLinks expire at ' +
-    new Date(first.exp * 1000).toISOString().slice(11, 16) +
-    ' UTC on ' +
-    new Date(first.exp * 1000).toISOString().slice(0, 10) +
-    '.';
-  return { text, rows };
-}
-async function publish(env, ctx, store, msg, source, mode, base, id) {
-  const uid = String(msg.from.id),
-    gid = msg.chat.type === 'private' ? '' : String(msg.chat.id);
-  const reply = (text, rows = []) => send(env, msg.chat.id, text, rows, msg);
-  const grants = await store.grant(uid, gid, source, id);
-  if (grants.error) {
-    await reply(html(grants.error));
+  if (items.length > 1) {
+    const choices = items.map((item, i) => [link(i + 1 + '. ' + label(item.name, 38), item.url)]);
+    await send(
+      env,
+      msg,
+      card('*' + items.length + ' archives*\n' + expiry(items[0].expires), ...choices),
+    );
     return;
   }
-  const sets = mode === 'each' ? source.map((s) => [s]) : [source],
-    items = [];
-  for (const parts of sets) {
-    const query = await ticket(env, parts, uid, gid, grants);
-    const stub = room(env, grants.generation, query.get('k'));
-    await stub.attach(parts, Number(query.get('exp')) * 1000);
-    const name = nameFromUrl(parts[0]) || 'Archive';
-    items.push({
-      stub,
-      query: query.toString(),
-      exp: Number(query.get('exp')),
-      name: name.slice(0, 120),
-    });
-  }
-  const details = grants.mode === 'details',
-    card = resultCard(items, base, details);
-  const sent = await reply(card.text, card.rows);
-  if (items.length === 1) {
-    ctx.waitUntil(
-      (async () => {
-        const result = await items[0].stub.page(0, '');
-        const ready = resultCard(items, base, details, result);
-        await edit(env, msg.chat.id, sent.message_id, ready.text, ready.rows);
-      })().catch(() => console.warn('archive_card_update_failed')),
-    );
-  }
-  if (env.DUMP_CHAT_ID)
-    ctx.waitUntil(
-      send(
-        env,
-        env.DUMP_CHAT_ID,
-        '<b>Archive request</b>\nFrom <code>' +
-          uid +
-          '</code> · ' +
-          source.length +
-          ' source links\n' +
-          source.map((s, i) => '<a href="' + html(s) + '">Source ' + (i + 1) + '</a>').join(' · '),
-        card.rows,
-      ).catch(() => console.warn('activity_log_failed')),
-    );
+  // Deliver a working link immediately, then update the same message when the index is ready.
+  const [item] = items;
+  const sent = await send(env, msg, archiveCard(item));
+  ctx.waitUntil(
+    item.stub
+      .page(0, '')
+      .then((index) => edit(env, sent, archiveCard(item, index)))
+      .catch(() => console.warn('archive_card_update_failed')),
+  );
 }
-const groupCommands = new Set(['id', 'help', 'start', 'zip', 'zipparts', 'zipextracted']);
-async function processUpdate(env, ctx, store, update, base) {
-  if (update.callback_query) {
-    await callback(env, store, update.callback_query);
-    return;
-  }
-  const member = update.my_chat_member;
-  if (member) {
-    if (!owners(env).length) return;
-    if (
-      !['group', 'supergroup'].includes(member.chat?.type) ||
-      !['member', 'administrator'].includes(member.new_chat_member?.status) ||
-      ['member', 'administrator'].includes(member.old_chat_member?.status)
-    )
-      return;
-    const id = String(member.chat.id),
-      name = member.chat.title || 'Telegram group';
-    const state = await store.request(id, name);
-    if (state === 'new' && owners(env).includes(String(member.from?.id))) {
-      await store.decide(id, 'allowed', name);
-      await send(env, id, 'CF Stream is ready. Send /help for the archive commands.');
-    } else if (state === 'new') await notifyOwners(env, id, name);
+
+async function processUpdate(env, ctx, update, base) {
+  const callback = update.callback_query;
+  if (callback) {
+    await telegram(env, 'answerCallbackQuery', { callback_query_id: callback.id });
+    const msg = callback.message;
+    if (msg?.chat && ['help', 'start'].includes(callback.data))
+      await edit(env, msg, guide(base, msg.chat.type !== 'private', callback.data === 'help'));
     return;
   }
   const msg = update.message;
-  if (
-    !msg?.chat ||
-    !msg.from ||
-    msg.from.is_bot ||
-    !['private', 'group', 'supergroup'].includes(msg.chat.type)
-  )
+  if (!msg?.chat || msg.from?.is_bot || !['private', 'group', 'supergroup'].includes(msg.chat.type))
     return;
-  const group = msg.chat.type !== 'private',
-    uid = String(msg.from.id),
-    gid = group ? String(msg.chat.id) : '';
-  const raw = (msg.text || msg.caption || '').trim(),
-    match = /^\/([a-z0-9_]+)(?:@([a-z0-9_]+))?(?:\s+([\s\S]*))?$/i.exec(raw);
-  const command = match?.[1].toLowerCase() || '',
-    arg = match?.[3]?.trim() || '';
-  if (group && !groupCommands.has(command)) return;
-  if (match?.[2] && (await botName(env)).toLowerCase() !== match[2].toLowerCase()) return;
-  const reply = (text, rows = []) => send(env, msg.chat.id, text, rows, msg);
-  if (command === 'id') {
-    await reply(
-      '<b>Your Telegram ID</b>\n<code>' +
-        uid +
-        '</code>' +
-        (group ? '\nGroup · <code>' + gid + '</code>' : ''),
+  const group = msg.chat.type !== 'private';
+  const raw = (msg.text || msg.caption || '').trim();
+  const match = /^\/([a-z0-9_]+)(?:@([a-z0-9_]+))?(?:\s|$)/i.exec(raw);
+  const command = match?.[1].toLowerCase();
+  if (group && !commands.has(command)) return;
+  if (match?.[2] && match[2].toLowerCase() !== (await botName(env)).toLowerCase()) return;
+  if (!group && command === 'start') {
+    // An old chat-specific menu takes priority over the new private menu.
+    const scope = { type: 'chat', chat_id: msg.chat.id };
+    ctx.waitUntil(
+      telegram(env, 'deleteMyCommands', { scope }).catch(() =>
+        console.warn('telegram_menu_refresh_failed'),
+      ),
     );
-    return;
   }
-  if (!owners(env).length) {
-    if (!group) await reply(
-      'Archive access is waiting for an owner to be configured. Your Telegram ID is <code>' +
-      uid + '</code>.', [[webButton('Explore the sample', base + '/demo')]]);
-    return;
-  }
-  if (group && msg.sender_chat) {
-    await reply('Send the command from your personal account so your access can be checked.');
-    return;
-  }
-  if (!group && owners(env).includes(uid) && (await admin(command, arg, env, store, msg.chat.id, reply)))
-    return;
-  const state = await store.context(uid, gid);
-  if (!state.allowed) {
-    if (state.blocked) {
-      if (!group)
-        await reply('Access to this bot is blocked. Contact the owner if this needs to change.');
-      return;
-    }
-    const id = gid || uid,
-      label = group
-        ? msg.chat.title
-        : [msg.from.first_name, msg.from.last_name].filter(Boolean).join(' ');
-    const requested = await store.request(id, label || id);
-    if (group && state.owner && requested !== 'blocked') {
-      await store.decide(gid, 'allowed', label || id);
-    } else {
-      if (requested === 'new') await notifyOwners(env, id, label || id);
-      if (!group || requested === 'new')
-        await reply(
-          (!group
-            ? '<b>Welcome to CF Stream</b>\nOpen files from a remote archive, right in your browser.\n\n'
-            : '') +
-            (group ? 'This group' : 'Your account') +
-            ' is waiting for owner approval. ' +
-            (requested === 'new'
-              ? 'The request has been sent.'
-              : 'Your request is already on the list.'),
-          !group ? [[webButton('Explore the sample', base + '/demo')]] : [],
-        );
-      return;
-    }
-  }
-  if (command === 'start') {
-    await reply(
-      group
-        ? '<b>CF Stream</b>\nSend /zipparts for a split archive or /zipextracted for separate archives. I’ll reply here with one archive card.'
-        : welcome,
-      [[webButton('See how it works', base + '/')]],
-    );
-    return;
-  }
-  if (command === 'help') {
-    await reply(help + (state.owner && !group ? '\n\nUse /admin for access and settings.' : ''));
-    return;
-  }
-  if (command && !['zip', 'zipparts', 'zipextracted'].includes(command)) {
-    await reply('That command is not available here. Send /help for the commands you can use.');
-    return;
-  }
-  const rawLinks = [...new Set([...messageLinks(msg), ...messageLinks(msg.reply_to_message)])];
-  if (!rawLinks.length) {
-    await reply(
+  if (command === 'start' || command === 'help')
+    return send(env, msg, guide(base, group, command === 'help'));
+  const hint = (text) => send(env, msg, card(md(text)));
+  if (command && !commands.has(command))
+    return hint('Send an archive link or use /help for examples.');
+
+  let links = messageLinks(msg);
+  if (!links.length && command) links = messageLinks(msg.reply_to_message);
+  if (!links.length)
+    return hint(
       command
-        ? 'Add the source link after the command, or reply to a message containing it.'
-        : 'Send a direct archive link, or use /help for split archives.',
+        ? 'Add the links after /' + command + ' or reply to a message with links.'
+        : 'Send a direct download link to a ZIP, 7z, RAR or TAR archive.',
     );
-    return;
+  if (links.length > MAX_LINKS) return hint('Send up to ' + MAX_LINKS + ' links at a time.');
+  let sources;
+  try {
+    sources = [...new Set(links.map(sourceUrl))];
+  } catch (error) {
+    if (error instanceof Problem) return hint(error.message);
+    throw error;
   }
-  if (rawLinks.length > MAX_LINKS) {
-    await reply('Send up to ' + MAX_LINKS + ' links in one request.');
-    return;
-  }
-  const links = rawLinks.map(sourceUrl);
-  if (!command && links.length > 1) {
-    await reply(
-      'Use /zipparts if these links belong to one archive, or /zipextracted for separate archives.',
-    );
-    return;
-  }
-  await publish(
-    env,
-    ctx,
-    store,
-    msg,
-    links,
-    command === 'zipextracted' ? 'each' : 'parts',
-    base,
-    String(update.update_id),
-  );
+  if (command === 'parts' && sources.length < 2)
+    return hint('Send /parts followed by at least two different links, one per part.');
+  await publish(env, ctx, msg, base, command === 'parts' ? [sources] : sources.map((url) => [url]));
 }
 
 export async function webhook(req, env, ctx) {
@@ -282,11 +257,9 @@ export async function webhook(req, env, ctx) {
   if (claim === 'pending')
     return new Response('Processing', { status: 503, headers: { 'Retry-After': '5' } });
   try {
-    await processUpdate(env, ctx, store, update, new URL(req.url).origin);
+    await processUpdate(env, ctx, update, new URL(req.url).origin);
   } catch (e) {
-    if (e instanceof Problem && update.message) {
-      await send(env, update.message.chat.id, html(e.message), [], update.message);
-    } else if ([400, 403].includes(e.status)) {
+    if ([400, 403].includes(e.status)) {
       console.warn('telegram_delivery_rejected', e.status);
     } else {
       await store.retry(id);

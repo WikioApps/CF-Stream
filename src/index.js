@@ -1,16 +1,12 @@
 import { ArchiveRoom } from './catalog.js';
-import { BotDesk, checkTicket } from './access.js';
-import { botToken, desk, room, release } from './config.js';
+import { BotDesk, checkTicket, attachArchive } from './access.js';
+import { botToken, MAX_LINKS, room, release } from './config.js';
 import { webhook } from './telegram.js';
-import { botName } from './bot-api.js';
-import { monitorWebhook, webhookDesk } from './webhook.js';
+import { botName, monitorWebhook, webhookDesk } from './webhook.js';
 import { serve, playlist } from './media.js';
-import { Problem, publicIssue } from './util.js';
-import { home, library, errorPage, mark } from './web/pages.js';
-import { demoFile, demoList, poster } from './web/demo.js';
-import styles from './web/style.css?raw';
-import browser from './web/browser.js?raw';
-
+import { Problem, publicIssue, sourceUrl } from './util.js';
+import { library, errorPage } from './web/pages.js';
+import { demoFile, demoList } from './web/demo.js';
 export { ArchiveRoom, BotDesk };
 const privateHeaders = {
   'Cache-Control': 'private, no-store',
@@ -40,15 +36,48 @@ let nextMonitorCheck = 0;
 function checkMonitorOnVisit(env, ctx, origin) {
   if (origin !== env.WEBHOOK_ORIGIN || Date.now() < nextMonitorCheck) return;
   nextMonitorCheck = Date.now() + 60_000;
-  ctx.waitUntil(monitorWebhook(env).catch(() => {
-    nextMonitorCheck = 0;
-    console.warn('webhook_monitor_unavailable');
-  }));
+  ctx.waitUntil(
+    monitorWebhook(env).catch(() => {
+      nextMonitorCheck = 0;
+      console.warn('webhook_monitor_unavailable');
+    }),
+  );
 }
 function fromResult(data) {
   if (data?.error) throw new Problem(data.status || 503, data.error);
   return data;
 }
+async function readParts(req, origin) {
+  const sender = req.headers.get('Origin');
+  if (sender && sender !== origin) throw new Problem(403, 'Open the archive from this site.');
+  if (!req.body || req.headers.get('Content-Type')?.split(';')[0] !== 'application/json')
+    throw new Problem(415, 'Send the archive links as JSON.');
+  const decoder = new TextDecoder();
+  let body = '',
+    size = 0;
+  for await (const chunk of req.body) {
+    size += chunk.byteLength;
+    if (size > 96 * 1024) throw new Problem(413, 'The archive links are too long.');
+    body += decoder.decode(chunk, { stream: true });
+  }
+  let parts;
+  try {
+    parts = JSON.parse(body + decoder.decode()).parts;
+  } catch {
+    throw new Problem(400, 'Check the archive links and try again.');
+  }
+  if (!Array.isArray(parts) || parts.length < 1 || parts.length > MAX_LINKS)
+    throw new Problem(400, 'Use between 1 and ' + MAX_LINKS + ' links for one archive.');
+  const links = parts.map((value) => {
+    if (typeof value !== 'string' || /\s/.test(value))
+      throw new Problem(400, 'Enter one direct download link per part.');
+    return sourceUrl(value);
+  });
+  if (new Set(links).size !== links.length)
+    throw new Problem(400, 'Each part needs a different link.');
+  return links;
+}
+
 async function route(req, env, ctx, url) {
   const path = url.pathname,
     p = url.searchParams;
@@ -65,11 +94,19 @@ async function route(req, env, ctx, url) {
       return new Response(null, { status: 404, headers: privateHeaders });
     if (req.method === 'HEAD')
       return new Response(null, {
-        status: 204, headers: { ...privateHeaders, 'CF-Stream-Version': release(env) },
+        status: 204,
+        headers: { ...privateHeaders, 'CF-Stream-Version': release(env) },
       });
     if (req.method === 'GET') return json(req, await webhookDesk(env).webhookStatus());
     if (req.method === 'POST') return webhook(req, env, ctx);
     return new Response(null, { status: 405, headers: { Allow: 'GET, HEAD, POST' } });
+  }
+  if (path === '/open' && req.method === 'POST') {
+    const parts = await readParts(req, url.origin);
+    const archive = await attachArchive(env, parts);
+    // Surface source errors beside the input, before navigating away.
+    fromResult(await archive.stub.page(0, ''));
+    return json(req, { url: archive.url });
   }
   if (!['HEAD', 'GET'].includes(req.method))
     return new Response(null, {
@@ -78,13 +115,15 @@ async function route(req, env, ctx, url) {
     });
   if (path === '/' && !p.has('sig') && !p.has('p') && !p.has('k')) {
     checkMonitorOnVisit(env, ctx, url.origin);
-    return page(req, home(Boolean(botToken(env))));
+    return page(req, library(true, Boolean(botToken(env)), true));
   }
   if (path === '/connect') {
     checkMonitorOnVisit(env, ctx, url.origin);
     if (!botToken(env))
-      return page(req, errorPage('Explore the sample archive',
-        'You can play the sample video and download its files while Telegram is being set up.', true));
+      return page(
+        req,
+        errorPage('Telegram is offline', 'You can open archive links directly on the website.'),
+      );
     let username;
     try {
       username = await botName(env);
@@ -98,37 +137,19 @@ async function route(req, env, ctx, url) {
       headers: { Location: 'https://t.me/' + username, ...privateHeaders },
     });
   }
-  const assets = {
-    '/assets/style.css': ['text/css; charset=utf-8', styles],
-    '/assets/browser.js': ['application/javascript; charset=utf-8', browser],
-    '/assets/mark.svg': ['image/svg+xml', mark],
-  };
-  if (Object.hasOwn(assets, path) || path === '/assets/ridge.webp') {
-    const [type, body] = assets[path] || ['image/webp', poster()];
-    return new Response(req.method === 'HEAD' ? null : body, {
-      headers: {
-        'Content-Type': type,
-        'Cache-Control': 'public, max-age=300',
-        'X-Content-Type-Options': 'nosniff',
-      },
-    });
-  }
   const demo = path === '/demo' || path.startsWith('/demo/'),
     action = demo ? path.slice(5) || '/archive' : path;
   const isPage = ['/', '/archive', '/movi'].includes(action),
     fileAction =
       action === '/video' || action.startsWith('/download/') || action.startsWith('/playlist/');
   if (!isPage && action !== '/list' && !fileAction)
-    throw new Problem(
-      404,
-      'This page does not exist. You can return home or open a new archive from Telegram.',
-    );
+    throw new Problem(404, 'This page does not exist. Return home to open an archive.');
   let stub;
   if (!demo) {
-    await checkTicket(env, p, desk(env));
+    await checkTicket(env, p);
     stub = room(env, p.get('v'), p.get('k'));
   }
-  if (isPage) return page(req, library(demo), 200, demo);
+  if (isPage) return page(req, library(demo, Boolean(botToken(env))), 200, demo);
   const offset = Number(p.get('offset') || 0),
     search = (p.get('search') || '').slice(0, 180);
   if (action === '/list') {
@@ -173,7 +194,7 @@ export default {
           route: url.pathname.split('/').slice(0, 2).join('/'),
           status: issue.status,
         });
-      if (url.pathname.endsWith('/list') || url.pathname === '/telegram')
+      if (url.pathname.endsWith('/list') || ['/telegram', '/open'].includes(url.pathname))
         return json(req, { error: issue.message }, issue.status);
       if (
         req.headers.get('Accept')?.includes('text/html') ||
@@ -190,7 +211,6 @@ export default {
                   ? 'Access unavailable'
                   : 'Could not open this link',
             issue.message,
-            url.pathname === '/connect',
           ),
           issue.status,
         );

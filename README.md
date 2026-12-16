@@ -1,79 +1,54 @@
 # CF Stream
 
-Open a ZIP, 7z, RAR or TAR link in Telegram and choose a file to watch or download. The bot sends one archive card. The website shows the file list, size and download button for each entry.
+Paste a direct archive link to browse files, play a video or download a single entry. The website works on its own. Connect a Telegram bot whenever you want to open links from chats.
 
-[Open CF Stream](https://cf-stream.richapis.workers.dev/) · [Try the sample archive](https://cf-stream.richapis.workers.dev/demo) · [Open the Telegram bot](https://cf-stream.richapis.workers.dev/connect)
+## Run locally
 
-## Open an archive
+Use Node.js 24.22 or later in the 24.x series. No environment file is required.
 
-| What you have                   | What to send                             |
-| ------------------------------- | ---------------------------------------- |
-| One archive in a private chat   | Paste its direct download link           |
-| Several parts of one archive    | `/zipparts URL1 URL2`                    |
-| Separate archives               | `/zipextracted URL1 URL2`                |
-| Links already posted in a group | Reply to the message with either command |
+```sh
+npm ci
+npm run dev
+```
 
-The host must allow HTTP byte ranges. ZIP, 7z and RAR entries must be stored without compression or encryption. Plain TAR works too. An archive can contain a mix of files. The browser lists the ones it can open and shows how many were skipped.
+Open the address printed in the terminal. The homepage includes a sample ZIP with a short video, a text file and subtitles. Run `npm test` to build the production Worker and exercise it in Miniflare with local SQLite storage and simulated file and Telegram services.
 
-Opening a 10 GB ZIP reads its directory and a few headers. Downloading a 700 MB file then transfers about 700 MB from the source through Cloudflare to your device. Seeking and buffering can make extra requests. The original host needs to stay online.
+## Deploy to Cloudflare
 
-## Use the player
+1. Check `name` and `productionOrigin` in `cloudflare.config.ts`. The current values target `cf-stream.richapis.workers.dev`. For a different Worker, use its own name and public HTTPS origin.
+2. With Cloudflare Builds, use `npm run build` for the build command and `npm run deploy:production` for production deployment. From a local checkout, run `npx cf auth login` after `npm ci` and use the same build and deployment commands.
+3. Enable the public address under **Settings → Domains & Routes**. Open the homepage and try a direct link. Cloudflare provisions both SQLite Durable Objects during deployment.
 
-Choose **Play** beside a video. The standard player supports seeking, playback speed, screen fit and local SRT, VTT, ASS or SSA subtitles. If the video has an audio track your browser cannot play, choose **Compatibility player** or **External player**. The compatibility player loads from your Worker when selected. **Download** saves the original bytes and supports resume.
+Access is public. Anyone can submit a link and anyone with a signed link can read the archive until it expires. Requests and transfers count toward your Cloudflare and file host usage. Monitor usage and apply rate limits at the edge if needed.
 
-## Host your own
+## Connect Telegram later
 
-Use Node.js 24.22 or newer in the 24.x series and a Cloudflare account. The project runs on Workers Free within the plan limits. Cloudflare creates the two SQLite-backed Durable Object namespaces when you deploy.
+Add `TELEGRAM_TOKEN` as a Worker **secret** under **Settings → Variables and Secrets**, then save and deploy. Only the token is required. Existing installations can also use `BOT_TOKEN`. Keep `SECRET` if you previously set a custom webhook secret. The bot works in private chats and groups without approvals.
 
-### Deploy the website
+The production deploy starts the webhook monitor. Visiting the live homepage also starts it. It checks for a token every five minutes and registers the webhook and command menus on the production origin. Local development and preview builds skip registration. Visit `/telegram` on the production site to check status.
 
-1. Connect this repository to your Worker in Cloudflare. Set the build command to `npm run build` and the production deploy command to `npm run deploy:production`. This uploads the build and starts the Telegram monitor on the live site. Turn on the Worker's public address under **Settings → Domains & Routes**.
-2. The homepage, sample video and sample downloads work immediately, including on a fresh installation with no Telegram settings. For a fork, set `name` and `productionOrigin` in `cloudflare.config.ts` to your own Worker name and public HTTPS address before connecting a bot. This repository already points to `https://cf-stream.richapis.workers.dev`.
-3. To deploy from your computer, run `npm ci`, `npx cf auth login`, `npm run build` and `npm run deploy:production`. Use `npm run dev` for a local preview.
+- `waiting_for_token` means the website is ready and Telegram is optional.
+- `registered` means Telegram confirmed the webhook. Use `/connect` to open the bot.
+- `connected_elsewhere` means the token already points to another URL. To move it deliberately, set the same secrets locally in `.dev.vars` and run `npm run webhook -- https://your-worker.workers.dev`.
 
-### Connect Telegram when you are ready
-
-Open the Worker's **Settings → Variables and Secrets**. Add `TELEGRAM_TOKEN` as a **Secret** using your BotFather token, then save and deploy the change. Existing Worker secrets are picked up automatically. The build does not need a copy of them.
-
-| Setting | When to add it |
+| In Telegram | Action |
 | --- | --- |
-| `TELEGRAM_TOKEN` | Connects the bot. `BOT_TOKEN` also works. |
-| `OWNER_IDS` | Enables private archive requests and owner commands. Send `/id` to the bot to find your ID. Separate multiple IDs with commas. `ALLOWED_IDS` also works. |
-| `SECRET` | Optional. Keep your existing secret if you have one. Otherwise the Worker derives the webhook secret from the bot token and uses a separate key for archive links. |
-| `DUMP_CHAT_ID` | Optional group or channel for one activity summary per request. |
+| Private chat | Paste a link. Send up to ten links together for separate archives. |
+| Group | Reply to a message with `/open` or send `/open URL`. |
+| Split archive | Send `/parts URL1 URL2` with all parts in order. |
+| Instructions | Use `/start` or `/help`. |
 
-The deploy command starts a Durable Object alarm. If you deploy directly with `npx cf deploy --prebuilt`, opening the live homepage once also starts it. The alarm survives deployments and wakes up every five minutes, even with the website closed. Once it finds a token for the live release, it registers `/telegram` and keeps pending Telegram messages. After registration it checks with Telegram once a day. Preview builds skip registration. This uses no account Cron Trigger slot.
+## Archive and player limits
 
-Open `/telegram` in your browser to check setup. `monitoring: true` means the alarm is armed. `waiting_for_token` means you can add your bot token whenever you are ready. `registered` means Telegram confirmed the webhook for this release. `retrying` means the Worker will try again automatically.
+The host must serve HTTP byte ranges without requiring cookies or sign-in. Plain TAR and unencrypted, uncompressed entries in ZIP, 7z and RAR are supported. Use **Store** when creating an archive. Add up to ten parts for a split archive. The browser shows up to 8,000 available files, 60 per page. Large archives can hit a scan limit and return a partial list.
 
-If this token already delivers messages to another address, the Worker leaves that bot connection alone. To move it intentionally, run `npm run webhook -- https://your-worker.workers.dev` on a machine with `TELEGRAM_TOKEN` and the same optional `SECRET` as the Worker. For normal deployments the Worker registers the webhook itself.
+The standard player supports seeking, playback speed, screen fit and local SRT, VTT, ASS and SSA subtitles. Try the compatibility player for additional codecs, or open the stream in an external player.
 
-### If an existing Worker reports a deployment conflict
+Signed links last 12 hours at most. A new Worker release invalidates previous links. The Worker keeps source URLs and indexes for up to one day after submission and streams file bytes on demand. The original source must remain available. Recent archives are kept for this tab in session storage. Playback positions and theme preferences stay in local storage.
 
-A successful build creates the bundle. An upload stopped by Cloudflare’s conflict check leaves production on its previous version. For a Worker last edited through the Dashboard or script API, use a signed-in terminal for the first deployment from this repository. Run `npm ci`, `npx cf auth login`, `npm run build` and `npx cf deploy --prebuilt`. Review the proposed replacement for your Worker and confirm it when the account, code and settings match. Future Git deployments can use the standard production deploy command above.
+## Code map
 
-## Access and cache
-
-Archive links work for 12 hours by default. The cache keeps file names, offsets and source details for up to 28 days after a source is submitted. Video and download bytes flow through the Worker. Sources with an ETag or last-modified date are checked on transfer. Other sources have their index refreshed after an hour.
-
-The cache survives ordinary Worker restarts. A deployment starts a fresh cache. An owner can do the same with `/resetcache` and its confirmation button. Both actions retire previous links, approvals, blocks and custom limits. Owner IDs come from the Worker secret. Retired archive rows expire automatically. No Workers KV namespace is needed.
-
-| Owner task                | Commands                                                                    |
-| ------------------------- | --------------------------------------------------------------------------- |
-| Review access             | `/pending`, `/list`, `/blocked`, `/groups`                                  |
-| Allow or block an account | `/allow ID`, `/block ID`, `/unblock ID`                                     |
-| Manage a group            | `/allowgroup -ID`, `/blockgroup -ID`                                        |
-| Set limits                | `/limit ID links=3 hours=12 daily=5` or `/limit ID hosts=files.example.com` |
-| Clear limits              | `/limit ID off`                                                             |
-| Change the archive card   | `/linkmode compact` or `/linkmode details`                                  |
-| Inspect settings          | `/cache`, `/admin`, `/dump`                                                 |
-
-Daily limits reset at midnight UTC. A group link checks the user who requested it and the group where it was issued.
-
-## Where to edit
-
-- `src/web/` contains the landing page, archive browser, player controls and the sample film.
-- `src/telegram.js`, `src/bot-api.js` and `src/admin.js` handle bot messages, Telegram calls and owner commands. `src/webhook.js` registers the live webhook.
-- `src/archives/` reads archive formats. `src/origin.js` and `src/media.js` handle HTTP ranges and downloads.
-- `src/catalog.js` stores file indexes. `src/access.js` manages permissions, signed links and duplicate Telegram updates.
-- `src/config.js` contains the link lifetime, cache period and request limits.
+- `src/index.js` routes web and Telegram requests. `src/access.js` signs links and deduplicates updates.
+- `src/telegram.js` handles chat interactions. `src/webhook.js` handles the Telegram API and registration.
+- `src/web/` contains the page templates and sample archive. `public/assets/` contains browser code, styles and artwork.
+- `src/archives/` reads file formats. `src/catalog.js` caches indexes. `src/origin.js` and `src/media.js` handle range requests and transfers.

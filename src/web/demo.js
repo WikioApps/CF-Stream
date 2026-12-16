@@ -1,9 +1,7 @@
 import bundle from './field-notes.zip?inline';
-import cover from './ridge.webp?inline';
 
 const decode = (uri) => Uint8Array.from(atob(uri.split(',')[1]), (c) => c.charCodeAt(0));
-let archive, index, image;
-export const poster = () => (image ??= decode(cover));
+let archive, index;
 function open() {
   if (index) return;
   archive = decode(bundle);

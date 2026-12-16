@@ -2,6 +2,11 @@ import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { cloudflare } from '@cloudflare/vite-plugin';
 import { defineConfig } from 'vite';
 
+const font = 'node_modules/@fontsource-variable/dm-sans';
+mkdirSync('public/fonts', { recursive: true });
+copyFileSync(font + '/files/dm-sans-latin-wght-normal.woff2', 'public/fonts/dm-sans.woff2');
+copyFileSync(font + '/LICENSE', 'public/fonts/LICENSE');
+
 const library = 'node_modules/movi-player';
 const vendor = 'public/player/0.4.1';
 mkdirSync(vendor, { recursive: true });

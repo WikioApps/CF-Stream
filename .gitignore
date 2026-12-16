@@ -8,3 +8,4 @@ dist/
 .dev.vars.*
 
 public/player/
+public/fonts/

@@ -1,5 +1,4 @@
-import { entrySegments } from './archives/layout.js';
-import { mediaBody } from './origin.js';
+import { entrySegments, mediaBody } from './origin.js';
 import { disposition, mime, leaf, Problem } from './util.js';
 
 function requestRange(header, size) {
@@ -51,7 +50,7 @@ export async function serve(req, name, asset, download, ctx) {
       status,
       headers,
     });
-  const segs = await entrySegments(asset.parts, asset.sizes, entry, start, end);
+  const segs = entrySegments(asset.parts, asset.sizes, entry, start, end);
   if (!segs.length || segs.reduce((sum, [, a, b]) => sum + b - a + 1, 0) !== length)
     throw new Problem(422, 'Part of this file is missing. Send all parts of the archive.');
   return new Response(await mediaBody(segs, asset.identities, length, req, ctx), {

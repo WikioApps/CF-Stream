@@ -2,7 +2,8 @@ export const enc = new TextEncoder();
 export const MB = 1_048_576;
 export const dvOf = (b) => new DataView(b.buffer, b.byteOffset, b.byteLength);
 export const u8str = (b) => new TextDecoder().decode(b);
-export const hex = (b) => Array.from(new Uint8Array(b), (x) => x.toString(16).padStart(2, '0')).join('');
+export const hex = (b) =>
+  Array.from(new Uint8Array(b), (x) => x.toString(16).padStart(2, '0')).join('');
 export const leaf = (name) =>
   String(name)
     .split(/[\\/]/)
@@ -70,12 +71,5 @@ export function publicIssue(error) {
       422,
       'The archive could not be read. Check that the link opens the file and that all parts are present.',
     );
-  if (
-    /^(This |That |The |Invalid |Damaged |Unsupported |File |Not a |A RAR |Zip64 |ZIP|7z|Part )/i.test(
-      error?.message || '',
-    ) &&
-    !/https?:\/\//i.test(error.message)
-  )
-    return new Problem(422, error.message.slice(0, 260));
   return new Problem(503, 'The archive service is busy. Please try again shortly.');
 }

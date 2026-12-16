@@ -1,5 +1,5 @@
-import { ScanLimit } from './layout.js';
-import { MB, u8str } from '../util.js';
+import { ScanLimit } from '../origin.js';
+import { MB, Problem, u8str } from '../util.js';
 
 export function tarChecksumOk(h) {
   if (h.length < 512 || h[0] === 0) return false;
@@ -38,7 +38,8 @@ export async function scanTar(rd, total) {
       let sp = p;
       while (sp < data.length && data[sp] !== 32) sp++;
       const len = Number(u8str(data.subarray(p, sp)));
-      if (!(len > 0)) break;
+      if (!Number.isSafeInteger(len) || len <= sp - p + 2 || p + len > data.length)
+        throw new Problem(422, 'Invalid TAR metadata.');
       const rec = u8str(data.subarray(sp + 1, p + len - 1)),
         eq = rec.indexOf('=');
       if (eq > 0) out[rec.slice(0, eq)] = rec.slice(eq + 1);
@@ -51,14 +52,14 @@ export async function scanTar(rd, total) {
       const h = await rd.read(pos, 512);
       if (h.every((v) => v === 0)) break;
       if (!tarChecksumOk(h))
-        throw new Error('This tar archive is damaged, or the parts are in the wrong order.');
+        throw new Problem(422, 'This TAR archive is damaged, or the parts are in the wrong order.');
       let size = num(h, 124, 136);
       const type = String.fromCharCode(h[156] || 48);
       const meta = type === 'L' || type === 'x' || type === 'K' || type === 'g';
       if (!meta && pax && pax.size !== undefined) size = Number(pax.size);
-      if (!Number.isSafeInteger(size) || size < 0) throw new Error('Invalid TAR entry size.');
+      if (!Number.isSafeInteger(size) || size < 0) throw new Problem(422, 'Invalid TAR entry size.');
       if (type === 'L' || type === 'x') {
-        if (size > MB) throw new Error('This tar archive is damaged.');
+        if (size > MB) throw new Problem(422, 'This TAR archive is damaged.');
         const data = await rd.read(pos + 512, size);
         if (type === 'L') longName = cstr(data, 0, data.length);
         else pax = paxRecords(data);

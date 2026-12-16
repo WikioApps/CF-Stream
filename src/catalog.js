@@ -1,10 +1,23 @@
 import { DurableObject } from 'cloudflare:workers';
-import { CACHE_DAYS, DAY, PAGE_SIZE } from './config.js';
-import { scanArchive } from './archives/index.js';
+import { CACHE_DAYS, DAY, MAX_LINKS, PAGE_SIZE } from './config.js';
+import { scanArchive, orderParts, originName } from './archives/index.js';
+import { zipDataStart } from './archives/zip.js';
 import { inspectParts } from './origin.js';
-import { orderParts, originName } from './archives/parts.js';
-import { canServe, dataStart } from './archives/layout.js';
 import { publicIssue, Problem } from './util.js';
+
+function canServe(name, entry) {
+  return (
+    entry.method === 0 &&
+    !entry.encrypted &&
+    !entry.incomplete &&
+    Number.isSafeInteger(entry.size) &&
+    entry.size >= 0 &&
+    name.length > 0 &&
+    name.length <= 4096 &&
+    name.isWellFormed() &&
+    !/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/.test(name)
+  );
+}
 
 export class ArchiveRoom extends DurableObject {
   constructor(ctx, env) {
@@ -22,15 +35,11 @@ export class ArchiveRoom extends DurableObject {
     return this.sql.exec('SELECT * FROM archive WHERE id=1').toArray()[0];
   }
   async attach(parts, minExpiry = 0) {
+    if (!Array.isArray(parts) || !parts.length || parts.length > MAX_LINKS)
+      throw new Problem(400, 'Choose between 1 and ' + MAX_LINKS + ' archive parts.');
     const now = Date.now(),
       old = this.record();
-    if (
-      old &&
-      old.expires > now &&
-      old.expires >= minExpiry &&
-      old.expires - now > (CACHE_DAYS - 1) * DAY
-    )
-      return;
+    if (old && old.expires > now && old.expires >= minExpiry) return;
     if (!old || old.expires <= now) this.sql.exec('DELETE FROM files');
     const expiry = now + CACHE_DAYS * DAY;
     this.sql.exec(
@@ -53,27 +62,31 @@ export class ArchiveRoom extends DurableObject {
     });
   }
   async scan(record) {
-    const sources = JSON.parse(record.sources),
-      samples = await inspectParts(sources);
-    const parts = await orderParts(sources, samples);
-    const index = await scanArchive(parts, samples);
+    // Leave room for the Telegram response within the background task window.
+    const deadline = AbortSignal.timeout(22_000);
+    const sources = JSON.parse(record.sources);
+    const samples = await inspectParts(sources, deadline);
+    const parts = await orderParts(sources, samples, deadline);
+    const index = await scanArchive(parts, samples, deadline);
     const files = [];
     let skipped = 0,
       total = 0;
     for (const [name, en] of index.entries) {
-      if (!canServe(en) || !Number.isSafeInteger(en.size) || en.size < 0 || name.length > 4096) {
+      if (!canServe(name, en)) {
         skipped++;
         continue;
       }
       files.push([name, en]);
       total += en.size;
+      if (!Number.isSafeInteger(total)) throw new Problem(422, 'This archive is too large.');
     }
     if (files.length > 8000)
-      throw new Problem(422, 'This archive has over 8,000 files. Send a smaller archive.');
+      throw new Problem(422, 'This archive has over 8,000 files. Try a smaller archive.');
     const info = {
       parts,
       sizes: index.sizes,
       identities: index.identities,
+      dataEnd: index.dataEnd,
       title: originName(samples.get(parts[0]), parts[0]) || 'Archive',
       count: files.length,
       skipped,
@@ -98,7 +111,7 @@ export class ArchiveRoom extends DurableObject {
   async ready() {
     const record = this.record();
     if (!record || record.expires <= Date.now())
-      throw new Problem(410, 'This archive has expired. Send its source link to the bot again.');
+      throw new Problem(410, 'This archive expired. Open the original download link again.');
     const saved = record.info && JSON.parse(record.info);
     if (
       saved &&
@@ -138,9 +151,10 @@ export class ArchiveRoom extends DurableObject {
     }
   }
   async locate(name) {
+    let i;
     try {
-      const i = await this.ready(),
-        row = this.sql.exec('SELECT detail FROM files WHERE name=?', name).toArray()[0];
+      i = await this.ready();
+      const row = this.sql.exec('SELECT detail FROM files WHERE name=?', name).toArray()[0];
       if (!row)
         throw new Problem(
           404,
@@ -148,12 +162,9 @@ export class ArchiveRoom extends DurableObject {
         );
       const entry = JSON.parse(row.detail);
       if (entry.data === null) {
-        await dataStart(i.parts, i.sizes, entry);
-        if (
-          !Number.isSafeInteger(entry.data) ||
-          entry.data + entry.size > i.sizes.reduce((a, b) => a + b, 0)
-        )
-          throw new Problem(422, 'This file is incomplete. Send all parts of the archive.');
+        entry.data = await zipDataStart(i, entry);
+        if (!Number.isSafeInteger(entry.data) || entry.data + entry.size > i.dataEnd)
+          throw new Problem(422, 'This file is incomplete. Include every part of the archive.');
         this.sql.exec(
           'UPDATE files SET detail=? WHERE name=? AND EXISTS(SELECT 1 FROM archive WHERE json_extract(info,?)=?)',
           JSON.stringify(entry),
@@ -164,6 +175,7 @@ export class ArchiveRoom extends DurableObject {
       }
       return { parts: i.parts, sizes: i.sizes, identities: i.identities, entry, stamp: i.stamp };
     } catch (e) {
+      if (e.status === 409 && i) this.invalidate(i.stamp);
       return issue(e);
     }
   }

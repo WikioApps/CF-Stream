@@ -1,11 +1,60 @@
-import { telegram } from './bot-api.js';
 import { botToken, DAY, release } from './config.js';
-import { enc, hex } from './util.js';
+import { enc, hex, sleep } from './util.js';
 
-const updates = ['message', 'callback_query', 'my_chat_member'];
+const updates = ['message', 'callback_query'];
 const minute = 60_000;
 const digest = async (values) =>
   hex(await crypto.subtle.digest('SHA-256', enc.encode(JSON.stringify(values))));
+
+export async function telegram(env, method, body, retry = true) {
+  const token = botToken(env);
+  if (!token) throw new Error('Telegram credentials are missing');
+  let response;
+  try {
+    response = await fetch('https://api.telegram.org/bot' + token + '/' + method, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(6500),
+    });
+  } catch {
+    throw new Error('Telegram could not be reached');
+  }
+  const answer = await response.json().catch(() => ({ ok: false }));
+  if (answer.ok) return answer.result;
+  if (answer.error_code === 429 && retry && answer.parameters?.retry_after <= 3) {
+    await sleep((answer.parameters.retry_after + 0.05) * 1000);
+    return telegram(env, method, body, false);
+  }
+  if (method === 'editMessageText' && /message is not modified/i.test(answer.description || ''))
+    return true;
+  const error = new Error('Telegram ' + method + ' failed');
+  error.status = answer.error_code || response.status;
+  error.wait = answer.parameters?.retry_after;
+  throw error;
+}
+
+let who;
+export async function botName(env) {
+  if (env.BOT_USERNAME && /^[a-z0-9_]{5,32}$/i.test(env.BOT_USERNAME)) return env.BOT_USERNAME;
+  if (who && who.key === botToken(env) && who.until > Date.now()) return who.name;
+  const me = await telegram(env, 'getMe', {});
+  who = { key: botToken(env), name: me.username, until: Date.now() + DAY };
+  return who.name;
+}
+
+// Private chats accept links directly. Groups need a command to address the bot.
+async function setMenus(env) {
+  const start = { command: 'start', description: 'Open CF Stream' };
+  const open = { command: 'open', description: 'Open a link or reply to one' };
+  const parts = { command: 'parts', description: 'Join the parts of a split archive' };
+  const help = { command: 'help', description: 'See examples and supported formats' };
+  await telegram(env, 'setMyCommands', { commands: [open, parts, help] });
+  await telegram(env, 'setMyCommands', {
+    scope: { type: 'all_private_chats' },
+    commands: [start, parts, help],
+  });
+}
 
 export function webhookUrl(origin) {
   const url = new URL(origin);
@@ -17,13 +66,15 @@ export function webhookUrl(origin) {
 export async function webhookSecret(env) {
   const token = botToken(env);
   if (!token) return null;
-  if (typeof env.SECRET === 'string' && /^[A-Za-z0-9_-]{1,256}$/.test(env.SECRET)) return env.SECRET;
+  if (typeof env.SECRET === 'string' && /^[A-Za-z0-9_-]{1,256}$/.test(env.SECRET))
+    return env.SECRET;
   return digest(['cf-stream/webhook/v1', token, env.SECRET || '']);
 }
 
 function matches(info, url) {
   return (
-    info.url === url && info.allowed_updates?.length === updates.length &&
+    info.url === url &&
+    info.allowed_updates?.length === updates.length &&
     updates.every((type) => info.allowed_updates.includes(type))
   );
 }
@@ -37,6 +88,7 @@ export async function registerWebhook(env, url) {
   });
   const info = await telegram(env, 'getWebhookInfo', {});
   if (!matches(info, url)) throw new Error('Telegram did not confirm the webhook settings.');
+  await setMenus(env);
   return info;
 }
 
