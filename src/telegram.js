@@ -55,7 +55,7 @@ function guide(base, group, page) {
         ),
         section(
           'Supported archives',
-          'Use plain TAR, or ZIP, RAR or 7z saved in Store mode (no compression). Password-protected files are skipped.',
+          'Use ZIP (Store or Deflate), plain TAR, or RAR and 7z in Store mode. Compressed ZIP videos play from the start. Password-protected files are skipped.',
         ),
       ].join('\n\n'),
       back,
@@ -134,21 +134,33 @@ async function replyCommand(env, reply) {
 function messageLinks(msg) {
   if (!msg) return [];
   const text = msg.text || msg.caption || '';
-  const links = [];
-  for (const entity of msg.entities || msg.caption_entities || []) {
-    if (entity.type === 'text_link') links.push(entity.url);
-    if (entity.type === 'url') {
-      const end = entity.offset + entity.length;
-      let url = text.slice(entity.offset, end);
-      // Telegram can stop a URL entity at a pasted Markdown-escaped query separator.
-      if (url.includes('?') && /\\&/.test(text.slice(end - 1, end + 2)))
-        url += text.slice(end).match(/^[^\s<>]*/)[0];
-      links.push(url);
-    }
+  let entities = (msg.entities || msg.caption_entities || []).filter(
+    ({ type }) => type === 'text_link' || type === 'url',
+  );
+  if (!entities.length) {
+    for (const match of text.matchAll(/https?:\/\/[^\s<>]+/gi))
+      entities.push({ offset: match.index, length: match[0].replace(/[.,;]+$/, '').length });
   }
-  if (links.length) return links;
-  const plain = text.replace(/\[[^\]\n]*\]\((https?:\/\/[^\s<>]+)\)/gi, '$1');
-  return (plain.match(/https?:\/\/[^\s<>]+/gi) || []).map((s) => s.replace(/[.,;]+$/, ''));
+  // A pasted [URL](URL) may produce two partial entities. Keep the destination
+  // once, preserving the order of split parts and explicit Telegram links.
+  const markdown = /\[(?:https?:\/\/[^\s<>]*?|(?:\\.|[^\[\]\\\r\n])*)\]\((https?:\/\/[^\s<>]+)\)/gi;
+  for (const match of text.matchAll(markdown)) {
+    const start = match.index;
+    const end = start + match[0].length;
+    const overlaps = (e) => e.offset < end && e.offset + e.length > start;
+    if (entities.some((e) => e.type === 'text_link' && overlaps(e))) continue;
+    entities = entities.filter((e) => !overlaps(e));
+    entities.push({ offset: start, length: match[0].length, url: match[1] });
+  }
+  return entities.sort((a, b) => a.offset - b.offset).map(({ offset, length, url }) => {
+    if (url) return url;
+    const end = offset + length;
+    // Telegram can stop a URL entity just before or after a Markdown backslash.
+    const rest = /\\[()[\]_&]/.test(text.slice(end - 1, end + 2))
+      ? text.slice(end).match(/^[^\s<>]*/)[0]
+      : '';
+    return text.slice(offset, end) + rest;
+  });
 }
 
 function label(name, max = 58) {
@@ -208,7 +220,7 @@ function mediaActions(url, index) {
     download.searchParams.set('file', file.name);
     const row = [];
     if (videos.length) row.push(play(file, 'Play', 'primary'));
-    if (download.href.length <= 1800)
+    if (!file.deflated && download.href.length <= 1800)
       row.push(
         link(
           solo ? 'Download' : 'Download video',
@@ -246,12 +258,19 @@ function mediaActions(url, index) {
 
 function archiveCard(base, item) {
   const { url, index, expires, parts } = item;
+  if (index.pixel)
+    return card(
+      section('Pixeldrain ZIP', 'Open in your browser to check access and read the file list directly from Pixeldrain.') +
+        '\n\nExpires ' + expiry(expires),
+      [link('Open in browser', url, 'primary')],
+    );
   if (index.error) {
     const retry = url && (index.status >= 500 || [409, 429].includes(index.status));
-    return card(section('Couldn’t open the archive', index.error), [
-      retry ? link('Retry in browser', url, 'primary') : website(base),
-      button('Link help', 'formats'),
-    ]);
+    return card(
+      section('Couldn’t open the archive', index.error),
+      [retry ? link('Retry in browser', url, 'primary') : website(base), button('Link help', 'formats')],
+      [link('Open a saved ZIP', base + '/local')],
+    );
   }
 
   const { file, buttons, shortcuts } = mediaActions(url, index);
@@ -260,6 +279,7 @@ function archiveCard(base, item) {
   const lines = [section(label(index.title), details.join(' · '))];
   if (file && label(file.name) !== label(index.title)) lines.push(md(label(file.name)));
   if (file?.size === 0) lines.push(md('This file is empty.'));
+  if (index.deflated) lines.push(md('Compressed videos play from the start. Download a video to skip ahead.'));
   if (index.skipped) {
     const reasons = Object.entries(index.omitted || {})
       .filter(([, count]) => count)
@@ -287,7 +307,7 @@ function results(base, items) {
       numbers.push(number);
       failures.set(index.error, numbers);
     } else {
-      choices.push([link(number + '. ' + label(index.title, 36), url)]);
+      choices.push([link(number + '. ' + (index.pixel ? 'Pixeldrain · Open in browser' : label(index.title, 36)), url)]);
       expiries.push(expires);
     }
   }
@@ -324,7 +344,7 @@ async function readArchive(env, base, { number, parts, index }) {
         410,
         'The link expired while I was reading it. Send a fresh download link.',
       );
-    if (!item.index.error && !item.index.count)
+    if (!item.index.pixel && !item.index.error && !item.index.count)
       throw new Problem(
         422,
         item.index.skipped

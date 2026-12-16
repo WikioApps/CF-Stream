@@ -40,7 +40,11 @@ The production deploy starts the webhook monitor. Visiting the live homepage als
 
 ## Archive and player limits
 
-The host must serve HTTP byte ranges without requiring cookies or sign-in. Plain TAR and unencrypted, uncompressed entries in ZIP, 7z and RAR are supported. Use **Store** when creating an archive. Add up to ten parts for a split archive. The browser shows up to 8,000 available files, 60 per page. Large archives can hit a scan limit and return a partial list.
+The host must serve HTTP byte ranges without requiring cookies or sign-in. Plain TAR and unencrypted, stored files in ZIP, 7z and RAR support seeking. Add up to ten parts for a split archive. The browser shows up to 8,000 available files, 60 per page. Large archives can hit a scan limit and return a partial list.
+
+ZIP Deflate entries play from the beginning. The browser reads only the selected entry, checks its size and CRC, and can save the extracted file. Seeking, external player links and playback resume require **Store** mode. Deflate needs service workers and gzip decompression support. Entries over 4 GiB or with unusually high expansion ratios are skipped.
+
+For public Pixeldrain ZIPs, the browser checks the official API directly. The host may restrict playback or third-party downloads. If you can download the archive, use **Help → Open a saved ZIP** or visit `/local`. Local mode reads stored ZIP entries from your device without an upload or a share link. Extract compressed or encrypted local files with an archive app.
 
 The standard player supports seeking, playback speed, screen fit and local SRT, VTT, ASS and SSA subtitles. Try the compatibility player for additional codecs, or open the stream in an external player.
 

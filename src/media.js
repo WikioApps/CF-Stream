@@ -1,7 +1,7 @@
 import { entrySegments, mediaBody } from './origin.js';
 import { disposition, mime, leaf, Problem } from './util.js';
 
-function requestRange(header, size) {
+export function requestRange(header, size) {
   if (!header || !/^bytes=/i.test(header)) return null;
   const m = /^bytes=(\d*)-(\d*)$/i.exec(header);
   if (!m || (!m[1] && !m[2])) return false;
@@ -17,7 +17,7 @@ function requestRange(header, size) {
 }
 export async function serve(req, name, asset, download, ctx) {
   const { entry, stamp } = asset,
-    size = entry.size;
+    size = entry.packed ?? entry.size;
   const tag = '"' + [stamp, entry.crc || 0, entry.data || 0, size].join('-') + '"';
   const headers = new Headers({
     'Content-Type': mime(name),
@@ -28,6 +28,11 @@ export async function serve(req, name, asset, download, ctx) {
     'X-Content-Type-Options': 'nosniff',
   });
   if (download) headers.set('Content-Disposition', disposition(name));
+  if (entry.packed != null) {
+    headers.set('Content-Type', 'application/octet-stream');
+    headers.set('X-File-Size', String(entry.size));
+    headers.set('X-CRC32', String(entry.crc));
+  }
   if (req.headers.get('If-None-Match')?.split(/,\s*/).includes(tag))
     return new Response(null, { status: 304, headers });
   const ifRange = req.headers.get('If-Range');

@@ -10,3 +10,5 @@ dist/
 public/player/
 public/fonts/
 public/icons/
+public/device.js
+public/local.js

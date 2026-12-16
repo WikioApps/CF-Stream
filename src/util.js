@@ -44,11 +44,10 @@ export class Problem extends Error {
 export function sourceUrl(input) {
   let url;
   try {
-    // Remove Markdown escaping on pasted query separators. Signed URLs must keep
-    // their original key order, case, percent escapes and literal plus signs.
-    const query = input.indexOf('?');
-    if (query >= 0 && input.includes('\\&'))
-      input = input.slice(0, query) + input.slice(query).replace(/\\&(?=[\w.-]+=)/g, '&');
+    // Markdown escapes must be removed before URL turns path backslashes into
+    // slashes. Do not decode, re-order or rebuild signed query strings.
+    input = /^\[.*?\]\((https?:\/\/\S+)\)$/i.exec(input)?.[1] || input;
+    input = input.replace(/\\([()[\]_]|&(?=[\w.-]+=))/g, '$1');
     url = new URL(input);
   } catch {
     throw new Problem(400, 'Paste the full download link, including https:// or http://.');

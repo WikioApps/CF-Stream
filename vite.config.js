@@ -1,6 +1,15 @@
 import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { cloudflare } from '@cloudflare/vite-plugin';
 import { defineConfig } from 'vite';
+import { rolldown } from 'rolldown';
+
+// Reuse the ZIP reader in browsers without exposing any Worker bindings.
+for (const [name, format] of [['device', 'iife'], ['local', 'es']]) {
+  const bundle = await rolldown({ input: 'src/web/' + name + '.js', platform: 'browser' });
+  await bundle.write({ file: 'public/' + name + '.js', format, minify: true });
+  await bundle.close();
+}
+
 // Ship one local sprite containing only the Phosphor glyphs used by the interface.
 const icons = 'node_modules/@phosphor-icons/core';
 const glyphs = [

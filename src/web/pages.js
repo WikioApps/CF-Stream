@@ -32,12 +32,13 @@ const dialogs = [
 ].join('');
 
 const help = [
-  ['Which links work?', 'Use the direct download link for a plain TAR or an unencrypted ZIP, RAR or 7z saved in Store mode. If the link opens a preview or asks you to sign in, look for a direct download option on the file host.'],
-  ['Why can I download the whole archive but not stream it?', 'Streaming needs access to small parts of a file. The host must support HTTP byte ranges. Files inside the archive must also be stored without compression. If you created the archive, choose Store when you save it.'],
+  ['Which links work?', 'Use a direct download link for a ZIP (Store or Deflate), a plain TAR, or an uncompressed RAR or 7z. For public Pixeldrain ZIPs in Store mode, your browser connects directly to Pixeldrain to check access and read the files.'],
+  ['Why can I download the whole archive but not stream it?', 'The file host must allow partial downloads. Videos compressed with ZIP Deflate can only play from the beginning. Download the individual video to skip ahead, or create an archive in Store mode for seeking.'],
   ['How do I open a split archive?', `Choose Split archive and paste all the links in order, one per line. Include each part once, up to ${MAX_LINKS} parts. Open separate archives one at a time.`],
   ['Why is the video silent or blank?', 'Some browsers can play the picture but not the audio in an MKV file. Try the compatibility player below the video, or open the stream in a player such as VLC.'],
   ['Who can open a shared link?', `Anyone who has it can browse the whole archive for up to ${LINK_HOURS} hours. A time limit set by the file host can shorten that window. Once it expires, submit a fresh download link.`],
-].map(([question, answer]) => `<details><summary>${question}${icon('plus')}</summary><p>${answer}</p></details>`).join('');
+].map(([question, answer]) => `<details><summary>${question}${icon('plus')}</summary><p>${answer}</p></details>`).join('') +
+  `<a href="/local" class="secondary">${icon('folder-open')} Open a saved ZIP</a>`;
 
 function layout(title, content, bot, landing = false) {
   return `<!doctype html>
@@ -114,6 +115,7 @@ export function home(bot) {
             <button id="erase" type="button" class="square" aria-label="Clear links" hidden>${icon('x')}</button>
           </div>
           <div id="feedback" role="alert"></div>
+          <a class="local-link" id="fallback" hidden href="/local">${icon('folder-open')} Open a saved ZIP instead</a>
           <button id="submit" class="primary" type="submit">
             <span>Open archive</span>${icon('arrow-right')}${icon('spinner-gap')}
           </button>
@@ -166,17 +168,28 @@ const player = `
     </details>
   </section>`;
 
-export function library(bot) {
+const chooser = `
+  <section class="error" id="chooser">
+    ${icon('folder-open')}<h1>Open a saved ZIP</h1>
+    <p>Choose a ZIP from this device. Your browser reads uncompressed files directly. Nothing is uploaded.</p>
+    <input type="file" id="localfile" accept=".zip,application/zip" hidden>
+    <button id="choose" class="primary">Choose ZIP ${icon('arrow-right')}</button>
+    <p role="alert" id="localerror"></p>
+  </section>`;
+
+export function library(bot, local = false) {
   return layout(
     'Archive',
     `
   <main class="shell" id="main">
     <div class="bar back">
       <a href="/">${icon('arrow-left')} New archive</a>
-      <button id="share">${icon('copy')} <span aria-live="polite">Copy archive link</span></button>
+      ${local ? '<a href="/local" id="another">Another ZIP</a>' :
+        `<button id="share">${icon('copy')} <span aria-live="polite">Copy archive link</span></button>`}
     </div>
+    ${local ? chooser : ''}
     ${player}
-    <section class="files" aria-labelledby="title">
+    <section class="files" aria-labelledby="title" ${local ? 'hidden' : ''}>
       <div class="filehead bar">
         <div class="fileinfo">
           <div class="box">${icon('folder-open')}</div>
@@ -190,6 +203,10 @@ export function library(bot) {
         </label>
       </div>
       <div id="notice" role="status" hidden></div>
+      <div id="host-actions" hidden>
+        <a class="secondary" id="host-page" target="_blank" rel="noopener noreferrer" hidden>Open Pixeldrain ${icon('arrow-square-out')}</a>
+        <a class="secondary" href="/local">${icon('folder-open')} Open a saved ZIP</a>
+      </div>
       <div id="filelist" aria-live="polite"></div>
       <button id="more" class="secondary" hidden>Load more files</button>
       <button id="retry" class="secondary" hidden>Try again</button>

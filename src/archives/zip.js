@@ -32,23 +32,23 @@ export class ZipEntryError extends Problem {
   }
 }
 
-// Resolve a stored file lazily so listing an archive never reads every local header.
-export async function zipDataStart(source, entry) {
-  const bytes = await readSpan(source, entry.voff, entry.voff + 29);
+// Resolve a file lazily. The browser reader supplies its own public range transport.
+export async function zipDataStart(source, entry, read = readSpan) {
+  const bytes = await read(source, entry.voff, entry.voff + 29);
   const header = new DataView(bytes.buffer);
   if (header.getUint32(0, true) !== 0x04034b50)
     throw new ZipEntryError('File header not found. Check that all parts are present and in order.');
   if (header.getUint16(6, true) & 1)
     throw new ZipEntryError('This file is encrypted. Choose a file without a password.', 'encrypted');
-  if (header.getUint16(8, true) !== 0)
-    throw new ZipEntryError('This file is compressed. Choose a file saved in Store mode.', 'compressed');
+  if (header.getUint16(8, true) !== entry.method)
+    throw new ZipEntryError('The ZIP headers disagree on compression. Get a new copy of the archive.');
   return entry.voff + 30 + header.getUint16(26, true) + header.getUint16(28, true);
 }
 
-export async function scanZip(source) {
+export async function scanZip(source, span = readSpan) {
   const { sizes, total } = source;
   const tailStart = Math.max(0, total - 131072);
-  const tail = await readSpan(source, tailStart, total - 1);
+  const tail = await span(source, tailStart, total - 1);
   const pos = zipEndRecord(tail);
   if (pos < 0)
     throw new Problem(422, 'The ZIP end record is missing. Include every part of the archive.');
@@ -66,7 +66,7 @@ export async function scanZip(source) {
   const read = (s, len) =>
     s >= tailStart && s + len <= total
       ? tail.slice(s - tailStart, s - tailStart + len)
-      : readSpan(source, s, s + len - 1);
+      : span(source, s, s + len - 1);
 
   // ZIP64 keeps the full directory offset and size in a separate record.
   if (count === 0xffff || cdSize === 0xffffffff || cdOff === 0xffffffff || cdDisk === 0xffff) {
@@ -156,13 +156,16 @@ export async function scanZip(source) {
       entries.set(name, {
         method,
         encrypted: !!(flags & 1),
-        size: csize,
+        size: usize,
+        ...(method === 8 ? { packed: csize } : {}),
         crc,
         voff: base[disk] + off,
         data: null,
         incomplete:
           disk >= sizes.length ||
           (method === 0 && csize !== usize) ||
+          (method === 8 && !csize) ||
+          !Number.isSafeInteger(usize) ||
           !Number.isSafeInteger(csize) ||
           !Number.isSafeInteger(off) ||
           base[disk] + off + 30 + csize > dataEnd,

@@ -71,6 +71,7 @@ function setupForm() {
     pending?.abort();
     pending = null;
     feedback.textContent = '';
+    $('fallback').hidden = true;
     form.removeAttribute('aria-busy');
     submit.disabled = false;
     submit.querySelector('span').textContent = 'Open archive';
@@ -165,6 +166,7 @@ function setupForm() {
       if (controller.signal.aborted) return;
       if (!response.ok) {
         update();
+        $('fallback').hidden = response.status === 400;
         explain(result.error || 'Could not read the archive. Check the link and try again.');
         return;
       }
@@ -223,17 +225,43 @@ document.addEventListener('DOMContentLoaded', () => {
 function pastedLink(line) {
   const text = line.trim();
   const url = /^\[.*?\]\((https?:\/\/\S+)\)$/i.exec(text)?.[1] || text;
-  return url.replace(/\\&(?=[\w.-]+=)/g, '&');
+  return url.replace(/\\([()[\]_]|&(?=[\w.-]+=))/g, '$1');
+}
+
+// Only archives requiring browser-side reads install the device reader.
+async function enableDeviceReader() {
+  const sw = navigator.serviceWorker;
+  if (!sw) throw new Error('Open this link in a full browser with service workers enabled.');
+  await sw.register('/device.js', { updateViaCache: 'none' });
+  if (sw.controller) return;
+  await new Promise((resolve, reject) => {
+    const finish = () => {
+      sw.removeEventListener('controllerchange', finish);
+      clearTimeout(timeout);
+      if (sw.controller) resolve();
+      else reject(new Error('The browser reader could not start. Reload or open this link in another browser.'));
+    };
+    const timeout = setTimeout(finish, 12000);
+    sw.addEventListener('controllerchange', finish);
+    if (sw.controller) finish();
+  });
 }
 
 function setupArchive() {
   const query = new URLSearchParams(location.search);
   const params = new URLSearchParams();
   for (const key of ['k', 'v', 'exp', 'sig']) params.set(key, query.get(key));
-  const requested = query.get('file');
+  const picker = $('localfile');
+  const requested = !picker && query.get('file');
+  let savedZip;
+  const localUrls = new Map();
+  const deflated = new Set();
+  let pixel, deviceReady = false, videoAllowed = true;
   const fileUrl = (path, name) => {
-    const p = new URLSearchParams(params);
+    if (picker) return localUrls.get(name);
+    const p = new URLSearchParams(pixel || params);
     p.set('file', name);
+    if (pixel || deflated.has(name)) path = '/device' + path;
     return path + '?' + p;
   };
   const leaf = (name) => name.split(/[\\/]/).pop() || name;
@@ -265,6 +293,7 @@ function setupArchive() {
     searchTimer;
   const loc = () => 'cfstream:' + params.get('k') + ':' + active;
   const position = () => {
+    if (picker) return 0;
     try {
       return Number(localStorage.getItem(loc())) || 0;
     } catch {
@@ -272,6 +301,7 @@ function setupArchive() {
     }
   };
   function save(value) {
+    if (picker) return;
     try {
       localStorage.setItem(loc(), String(value));
     } catch {}
@@ -335,7 +365,7 @@ function setupArchive() {
     }
     r.querySelector('.size').textContent = byteSize(file.size);
     const play = r.querySelector('button');
-    if (type === 'file-video' && file.size) {
+    if (videoAllowed && type === 'file-video' && file.size) {
       if (episode) {
         thumbnail.classList.add('episode');
         thumbnail.textContent = 'S' + episode[1] + '\nE' + episode[2];
@@ -347,7 +377,8 @@ function setupArchive() {
     } else play.remove();
     const a = r.querySelector('a');
     a.href = download(file.name);
-    a.download = leaf(file.name);
+    if (pixel || file.deflated) a.removeAttribute('download');
+    else a.download = name;
     a.setAttribute('aria-label', 'Download ' + file.name);
     a.title = 'Download ' + file.name;
     return r;
@@ -357,11 +388,12 @@ function setupArchive() {
     scanAbort?.abort();
     const ac = new AbortController();
     scanAbort = ac;
-    const p = new URLSearchParams(params);
+    const p = new URLSearchParams(pixel || params);
     p.set('offset', String(append ? next || 0 : 0));
     p.set('search', $('find').value.trim());
     $('more').hidden = true;
     $('retry').hidden = true;
+    $('host-actions').hidden = true;
     notice('');
     $('filelist').setAttribute('aria-busy', 'true');
     if (!append) {
@@ -369,16 +401,43 @@ function setupArchive() {
       $('filelist').replaceChildren();
     }
     try {
-      const res = await fetch('/list?' + p, { signal: ac.signal });
-      if (!res.ok) {
-        const e = await res.json().catch(() => ({}));
-        throw new Error(e.error || 'The file list could not be loaded.');
-      }
-      const data = await res.json();
+      const getPage = async (path) => {
+        const res = await fetch(path, { signal: ac.signal });
+        const data = await res.json().catch(() => null);
+        if (!res.ok || !data) throw new Error(data?.error || 'The file list could not be loaded.');
+        return data;
+      };
+      let data = picker
+        ? savedZip.page(Number(p.get('offset')), p.get('search'))
+        : await getPage((pixel ? '/device/list?' : '/list?') + p);
       if (ac.signal.aborted) return;
+      if (!deviceReady && (data.pixel || data.deflated)) {
+        await enableDeviceReader();
+        deviceReady = true;
+      }
+      if (ac.signal.aborted) return;
+      if (data.pixel) {
+        pixel = new URLSearchParams({ id: data.pixel });
+        $('host-page').href = 'https://pixeldrain.com/u/' + data.pixel;
+        $('host-page').hidden = false;
+        pixel.set('search', p.get('search'));
+        data = await getPage('/device/list?' + pixel);
+        pixel.delete('search');
+      }
+      if (ac.signal.aborted) return;
+      if (pixel && data.sha) pixel.set('sha', data.sha);
+      videoAllowed = data.videoAllowed !== false;
       $('title').textContent = data.title;
       document.title = data.title + ' · CF Stream';
-      if (firstLoad) remember(data.title, params);
+      if (firstLoad && !picker) remember(data.title, params);
+      if (picker) {
+        await Promise.all(data.files.map(async ({ name }) => {
+          if (localUrls.has(name)) return;
+          const blob = await savedZip.blob(name);
+          if (!ac.signal.aborted) localUrls.set(name, URL.createObjectURL(blob));
+        }));
+        if (ac.signal.aborted) return;
+      }
       const expires = new Date(params.get('exp') * 1000).toLocaleString(undefined, {
         month: 'short',
         day: 'numeric',
@@ -390,10 +449,10 @@ function setupArchive() {
         (data.count === 1 ? ' file' : ' files') +
         ' · ' +
         byteSize(data.total) +
-        ' · Expires ' +
-        expires;
+        (picker ? ' · On this device' : ' · Expires ' + expires);
       const group = document.createDocumentFragment();
       for (const file of data.files) {
+        if (file.deflated) deflated.add(file.name);
         files.push(file);
         group.append(row(file));
       }
@@ -402,6 +461,9 @@ function setupArchive() {
       next = data.next;
       $('more').hidden = next === null;
       const messages = [];
+      if (pixel) messages.push('Your browser reads this ZIP directly from Pixeldrain.');
+      if (!videoAllowed) messages.push('Pixeldrain only allows downloads for this file.');
+      if (data.deflated) messages.push('Compressed ZIP files play from the start. Download a video to skip ahead or use another player.');
       if (!files.length)
         messages.push(
           $('find').value
@@ -419,13 +481,15 @@ function setupArchive() {
       if (data.partial)
         messages.push('This list is partial. The archive reached the scanning limit.');
       notice(messages.join(' '));
-      if (firstLoad && requested && playable(requested))
+      if (firstLoad && requested && videoAllowed && playable(requested) &&
+          (!data.deflated || files.some((f) => f.name === requested)))
         select(requested, location.pathname.endsWith('/movi'));
       firstLoad = false;
     } catch (e) {
       if (ac.signal.aborted) return;
       if (firstLoad) $('title').textContent = 'File list unavailable';
       notice(e.message);
+      $('host-actions').hidden = !!picker;
       $('retry').hidden = false;
     } finally {
       if (!ac.signal.aborted) $('filelist').removeAttribute('aria-busy');
@@ -491,6 +555,7 @@ function setupArchive() {
     };
     try {
       const res = await fetch(fileUrl('/video', active), {
+        method: deflated.has(active) ? 'HEAD' : 'GET',
         headers: { Range: 'bytes=0-0', Accept: 'text/plain' },
         signal: AbortSignal.timeout(12000),
       });
@@ -512,7 +577,9 @@ function setupArchive() {
     if (version !== loadId) return;
     if (code === 2) return retry('The link works again. Retry playback to continue.');
     if (fallback) return select(active, true, media?.currentTime || position());
-    status.textContent = extended
+    status.textContent = picker || pixel || deflated.has(active)
+      ? 'This browser can’t play the video. Download just this file and try a player such as VLC.'
+      : extended
       ? 'The link works, but this video could not be decoded. Try an external player or download the file.'
       : 'The link works. Try the compatibility player for this video format.';
   }
@@ -529,19 +596,28 @@ function setupArchive() {
     active = name;
     markCurrent();
     extended = compat;
-    const resume = at ?? position();
+    const linear = deflated.has(name);
+    const local = !!picker || !!pixel || linear;
+    const resume = linear ? 0 : (at ?? position());
     $('watch').hidden = false;
     const filename = leaf(name);
     $('filmname').textContent = episodeCode.test(filename) ? readableTitle(filename) : filename;
     $('filmname').title = filename;
     $('savedl').href = download(name);
-    $('savedl').download = leaf(name);
-    $('external').href = openExternal(name);
+    if (local && !picker) $('savedl').removeAttribute('download');
+    else $('savedl').download = filename;
+    $('external').hidden = local;
+    $('copy').parentElement.hidden = local;
+    $('options').parentElement.hidden = local && extended;
+    $('options').parentElement.querySelector('summary').textContent =
+      local ? 'Player settings' : 'Player settings & links';
+    if (!local) $('external').href = openExternal(name);
     $('engine').textContent = extended ? 'Use standard player' : 'Compatibility player';
     $('options').hidden = extended;
     $('resume').hidden = true;
     $('playerstatus').textContent = extended ? 'Loading the compatibility player…' : '';
     showPlayer();
+    let adapter;
     if (extended) {
       try {
         await loadEngine();
@@ -557,7 +633,19 @@ function setupArchive() {
       media.setAttribute('wasmurl', '/player/0.4.1/movi.wasm');
       media.setAttribute('title', leaf(name));
       if (resume > 4) media.setAttribute('startat', String(Math.floor(resume)));
-      media.setAttribute('src', new URL(fileUrl('/video', name), location.origin).href);
+      const url = new URL(fileUrl('/video', name), location.origin).href;
+      if (linear && window.Movi?.HttpSource) {
+        // Movi 0.4.1 normally requests offsets. Deflate is a forward-only stream.
+        class LinearSource extends window.Movi.HttpSource {
+          async readStreamBackground(offset) {
+            if (offset) throw new Error('Seeking is unavailable for Deflate.');
+            const response = await fetch(this.url, { signal: this.streamSignal(), cache: 'no-store' });
+            if (!response.ok) throw new Error('HTTP ' + response.status);
+            return this.consumeNonRangeStream(response);
+          }
+        }
+        adapter = new LinearSource(url, {}, 16);
+      } else media.setAttribute('src', url);
       $('playerstatus').textContent = 'Use the player settings for audio tracks and subtitles.';
       media.addEventListener('errordisplay', () => diagnose(version, null, false), { once: true });
     } else {
@@ -584,7 +672,7 @@ function setupArchive() {
       }, { once: true });
       let tap;
       media.addEventListener('pointerup', (e) => {
-        if (e.pointerType !== 'touch') return;
+        if (linear || e.pointerType !== 'touch') return;
         const r = media.getBoundingClientRect(),
           x = (e.clientX - r.left) / r.width;
         if (e.clientY > r.bottom - 54) return;
@@ -605,6 +693,8 @@ function setupArchive() {
       $('resume').hidden = true;
       $('playerstatus').textContent = current.muted
         ? 'Unmute the player to hear the audio.'
+        : linear
+          ? 'Compressed video plays from the start. Download it to skip ahead.'
         : !extended && /\.mkv$/i.test(name)
           ? 'No sound? Try the compatibility player for other audio formats.'
           : '';
@@ -630,6 +720,7 @@ function setupArchive() {
       }
     });
     $('screen').append(current);
+    if (adapter) current.sourceAdapter = adapter;
     if (!compat) current.play().catch((error) => {
       if (version === loadId && error.name === 'NotAllowedError')
         $('playerstatus').textContent = 'Press Play to start the video.';
@@ -646,7 +737,7 @@ function setupArchive() {
     markCurrent();
     $('watch').hidden = true;
     if (requested) history.replaceState(null, '', '/archive?' + params);
-    (trigger || $('share')).focus();
+    (trigger || $('share') || $('another')).focus();
   };
   $('fit').onchange = () => {
     if (media) media.style.objectFit = $('fit').value;
@@ -734,7 +825,26 @@ function setupArchive() {
       $('delay').textContent = offset.toFixed(1) + ' s';
       applySubtitles();
     };
-  load();
+  if (!picker) return load();
+  $('choose').onclick = () => picker.click();
+  picker.onchange = async () => {
+    const file = picker.files[0];
+    if (!file) return;
+    $('choose').disabled = true;
+    $('localerror').textContent = '';
+    try {
+      const { openZip } = await import('/local.js');
+      savedZip = await openZip(file);
+      $('chooser').hidden = true;
+      document.querySelector('.files').hidden = false;
+      await load();
+    } catch (error) {
+      $('localerror').textContent = error.message || 'The ZIP could not be opened.';
+    } finally {
+      $('choose').disabled = false;
+      picker.value = '';
+    }
+  };
 }
 // Subtitle files stay on this device. Convert timestamps and strip styling for native cues.
 function stamp(value) {

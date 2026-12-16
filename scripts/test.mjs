@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { crc32, deflateRawSync } from 'node:zlib';
+import { crc32, deflateRawSync, inflateRawSync } from 'node:zlib';
 import { Miniflare, Response, convertV4MiniflareOptions } from 'miniflare';
 import { webhookSecret } from '../src/webhook.js';
 import { zipEndRecord } from '../src/archives/zip.js';
+import { openZip } from '../src/web/local.js';
 import { errorPage, home, library } from '../src/web/pages.js';
 
 const origin = 'https://stream.example';
@@ -59,10 +60,17 @@ function paddedZip64() {
 const empty = Buffer.alloc(22);
 empty.writeUInt32LE(0x06054b50);
 const stored = zip();
+const unsupported = zip(true);
+unsupported.writeUInt16LE(12, 8);
+unsupported.writeUInt16LE(12, unsupported.indexOf(Buffer.from('PK\x01\x02')) + 10);
+const escaped = String.raw`https://files.example/Film%20\(2021\)%20\[EN+HI\]\_x.zip?sig=a+B%2F%3D\&bytes=1234`;
+const plain = escaped.replaceAll('\\', '');
 const splitAt = stored.indexOf(clip) + 6;
 const parts = ['https://files.example/film.zip.001', 'https://files.example/film.zip.002'];
 const archives = new Map([
   [source, stored],
+  [plain, stored],
+  ['https://files.example/unsupported.zip', unsupported],
   ['https://files.example/padded.zip', paddedZip64()],
   ['https://files.example/capped.zip', stored],
   [parts[0], stored.subarray(0, splitAt)],
@@ -72,6 +80,7 @@ const archives = new Map([
 ]);
 
 function start(t, bindings = {}, replies = []) {
+  let redirects = 0;
   const worker = new Miniflare(
     convertV4MiniflareOptions({
       modules: true,
@@ -93,6 +102,11 @@ function start(t, bindings = {}, replies = []) {
           });
         }
         const path = new URL(req.url).pathname;
+        if (path === '/redirect') {
+          const location = ++redirects === 1 ? '/whole' : source;
+          return new Response(null, { status: 302, headers: { Location: location } });
+        }
+        if (path === '/invalid') return new Response(null, { status: 400 });
         if (path === '/preview') return new Response('<html>Sign in</html>', { headers: { 'Content-Type': 'text/html' } });
         if (path === '/whole') return new Response(stored);
         if (path === '/denied') return new Response(null, { status: 403 });
@@ -156,6 +170,7 @@ test('preview pages, host restrictions and missing range support have separate e
     ['preview', 422, /web page/],
     ['whole', 422, /byte ranges/],
     ['denied', 403, /denied access/],
+    ['invalid', 422, /fresh, complete/],
   ]) {
     const response = await openArchive(request, 'https://files.example/' + name);
     assert.equal(response.status, status);
@@ -188,12 +203,58 @@ test('the website rejects invalid links and unusable archives before navigation'
   assert.equal((await openArchive(request, source, source)).status, 400);
   for (const [name, reason] of [
     ['empty', /empty/i],
-    ['compressed', /store/i],
+    ['unsupported', /store/i],
   ]) {
     const response = await openArchive(request, 'https://files.example/' + name + '.zip');
     assert.equal(response.status, 422);
     assert.match((await response.json()).error, reason);
   }
+});
+
+test('ZIP Deflate publishes only the selected compressed span and its checksum', async (t) => {
+  const request = start(t);
+  const result = await openArchive(request, 'https://files.example/compressed.zip');
+  assert.equal(result.status, 200);
+  const query = new URL((await result.json()).url, origin).search;
+  const page = await (await request('/list' + query)).json();
+  assert.equal(page.deflated, 1);
+  assert.deepEqual(page.files, [{ name: 'clip.mp4', size: clip.length, deflated: true }]);
+  const params = query + '&file=clip.mp4';
+  const response = await request('/packed' + params);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('X-File-Size'), String(clip.length));
+  assert.equal(response.headers.get('X-CRC32'), String(crc32(clip)));
+  const bytes = Buffer.from(await response.arrayBuffer());
+  assert.deepEqual(inflateRawSync(bytes), clip);
+  assert.deepEqual(bytes, deflateRawSync(clip));
+  assert.equal((await request('/video' + params)).status, 422);
+  assert.equal((await request('/packed' + params.replace(/exp=\d+/, 'exp=1'))).status, 410);
+});
+
+test('public Pixeldrain identifiers are separated from signed URLs', async (t) => {
+  const request = start(t);
+  for (const url of ['https://cdn.pixeldrain.eu.cc/1234abcd?download', 'https://pixeldrain.com/u/1234abcd']) {
+    const result = await openArchive(request, url);
+    const query = new URL((await result.json()).url, origin).search;
+    assert.deepEqual(await (await request('/list' + query)).json(), { pixel: '1234abcd' });
+    assert.equal((await request('/packed' + query + '&file=clip.mp4')).status, 422);
+  }
+});
+
+test('a saved ZIP can be read locally with no server or upload', async () => {
+  const local = await openZip(new File([paddedZip64()], 'local.zip'));
+  assert.equal(local.page().count, 1);
+  assert.deepEqual(local.page(0, 'absent').files, []);
+  assert.deepEqual(Buffer.from(await (await local.blob('clip.mp4')).arrayBuffer()), clip);
+  await assert.rejects(local.blob('absent'), /Choose a file/);
+  await assert.rejects(openZip(new File([zip(true)], 'packed.zip')), /compressed/);
+});
+
+test('signed file paths keep their punctuation, and unreliable redirects get one fresh attempt', async (t) => {
+  const request = start(t);
+  assert.equal((await openArchive(request, escaped)).status, 200);
+  assert.equal((await openArchive(request, plain, escaped)).status, 400);
+  assert.equal((await openArchive(request, 'https://files.example/redirect')).status, 200);
 });
 
 test('a fresh installation opens, searches and streams archives without secrets', async (t) => {
@@ -294,4 +355,12 @@ test('Telegram accepts direct links and group commands once per authenticated up
   assert.match(mixed.text, /Link 2.*\n.*denied access/);
   assert.ok(mixed.reply_markup.inline_keyboard.flat().some((b) => b.url?.includes('/archive?')));
   assert.doesNotMatch(JSON.stringify(messages()), /token=private/);
+  await post(10, '[' + plain + '](' + escaped + ')');
+  assert.ok(messages().at(-1).reply_markup.inline_keyboard.flat().some((b) => b.text === 'Play'));
+  await post(11, 'https://files.example/compressed.zip');
+  assert.match(messages().at(-1).text, /from the start/);
+  assert.ok(!messages().at(-1).reply_markup.inline_keyboard.flat().some((b) => b.url?.includes('/download/')));
+  await post(12, 'https://cdn.pixeldrain.eu.cc/1234abcd?download');
+  assert.match(messages().at(-1).text, /Pixeldrain/);
+  assert.equal(messages().at(-1).reply_markup.inline_keyboard[0][0].text, 'Open in browser');
 });

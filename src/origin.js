@@ -12,6 +12,8 @@ const scanBudgets = new WeakMap();
 const fetchLimit = 40;
 
 function upstreamError(status, range, known) {
+  if (status === 400)
+    return new Problem(422, 'The host rejected this URL. Copy a fresh, complete download link from the original page.');
   if (status === 401)
     return new Problem(403, 'This host requires sign-in. Use a public download link.');
   if (status === 403)
@@ -89,8 +91,16 @@ async function openRange(input, start, end, signal, expected, budget) {
       const length = headers.has('Content-Length') ? Number(headers.get('Content-Length')) : null;
       if (length === 0) throw new Problem(422, 'The file is empty. Check the original download.');
       // Some hosts return 200 for a request covering the entire object, but 206 for seeks.
-      if (status === 200 && (start !== 0 || !length || length > end + 1 || range))
+      if (status === 200 && (start !== 0 || !length || length > end + 1 || range)) {
+        // Redirect hosts sometimes assign a download server that ignores Range.
+        // Discard its full response and retry the original link once.
+        if (visited.size > 1 && !budget.retriedRedirect && budget.left >= visited.size) {
+          budget.retriedRedirect = true;
+          await res.body?.cancel();
+          return openRange(input, start, end, signal, expected, budget);
+        }
         throw new Problem(422, NO_RANGES);
+      }
       if (!['', 'identity'].includes((headers.get('Content-Encoding') || '').toLowerCase()))
         throw new Problem(
           422,

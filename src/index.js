@@ -19,7 +19,7 @@ const pageHeaders = {
   'Content-Security-Policy':
     "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' blob: data:; media-src 'self' blob: data:; worker-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
 };
-const archivePages = new Set(['/', '/archive', '/movi']);
+const archivePages = new Set(['/', '/archive', '/movi', '/local']);
 const page = (req, html, status = 200) =>
   new Response(req.method === 'HEAD' ? null : html, { status, headers: pageHeaders });
 const json = (req, data, status = 200) =>
@@ -111,7 +111,7 @@ async function route(req, env, ctx, url) {
   }
   const isPage = archivePages.has(path);
   const fileAction =
-    path === '/video' || path.startsWith('/download/') || path.startsWith('/playlist/');
+    path === '/video' || path === '/packed' || path.startsWith('/download/') || path.startsWith('/playlist/');
   if (!isPage && !fileAction && path !== '/connect' && path !== '/list')
     throw new Problem(404, 'This page does not exist. Return home to open an archive.');
   if (!['HEAD', 'GET'].includes(req.method))
@@ -144,6 +144,7 @@ async function route(req, env, ctx, url) {
       headers: { Location: 'https://t.me/' + username, ...privateHeaders },
     });
   }
+  if (path === '/local') return page(req, library(hasBot, true));
   await checkTicket(env, p);
   if (isPage) return page(req, library(hasBot));
 
@@ -166,6 +167,8 @@ async function route(req, env, ctx, url) {
     if (plans.size >= 96) plans.delete(plans.keys().next().value);
     plans.set(key, { asset, until: Date.now() + 120000 });
   }
+  if ((asset.entry.packed != null) !== (path === '/packed'))
+    throw new Problem(422, 'Open the archive in your browser to read this file.');
   if (path.startsWith('/playlist/')) return playlist(req, url, name);
   try {
     return await serve(req, name, asset, path.startsWith('/download/'), ctx);

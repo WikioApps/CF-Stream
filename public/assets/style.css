@@ -270,6 +270,13 @@ textarea { resize: vertical; min-height: 88px; max-height: 38svh; padding: 5px 0
 #submit { margin-top: 20px; width: 100%; min-height: 56px; }
 #submit:disabled .i-arrow-right, #submit:enabled .i-spinner-gap { display: none; }
 .requirements { margin: 12px auto 0; display: flex; color: var(--muted); font-weight: 490; }
+.local-link { color: var(--accent); }
+.local-link .icon { width: 18px; }
+#host-actions { display: flex; gap: 10px; flex-wrap: wrap; padding: 0 20px 20px; }
+#chooser { padding-inline: 12px; }
+#chooser #localerror { color: var(--danger); font-size: 15px; }
+.actions:has(#external[hidden]) { display: flex; justify-content: space-between; }
+.tools:has(#copy) { flex-wrap: wrap; }
 #guide summary { display: flex; align-items: center; justify-content: space-between; gap: 12px; list-style: none; font-size: 16px; padding-block: 19px; }
 #guide summary::-webkit-details-marker { display: none; }
 #guide details[open] svg { transform: rotate(45deg); }
