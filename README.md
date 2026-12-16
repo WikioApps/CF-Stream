@@ -44,7 +44,9 @@ The host must serve HTTP byte ranges without requiring cookies or sign-in. Plain
 
 The standard player supports seeking, playback speed, screen fit and local SRT, VTT, ASS and SSA subtitles. Try the compatibility player for additional codecs, or open the stream in an external player.
 
-Signed links last 12 hours at most. A new Worker release invalidates previous links. The Worker keeps source URLs and indexes for up to one day after submission and streams file bytes on demand. The original source must remain available. Recent archives are kept for this tab in session storage. Playback positions and theme preferences stay in local storage.
+Signed links last up to 12 hours and survive routine deployments. For presigned R2 and S3 links the earliest host deadline takes precedence. Resubmitting a CF Stream link keeps its original expiry. Share links only with people you trust to browse the entire archive.
+
+The Worker keeps source URLs and indexes for up to one day after submission and streams file bytes on demand. The original source must remain available. Recent archives are kept for this tab in session storage. Playback positions, background and theme preferences stay in local storage.
 
 ## Code map
 

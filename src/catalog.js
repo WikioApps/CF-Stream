@@ -1,22 +1,34 @@
 import { DurableObject } from 'cloudflare:workers';
 import { CACHE_DAYS, DAY, MAX_LINKS, PAGE_SIZE } from './config.js';
 import { scanArchive, orderParts, originName } from './archives/index.js';
-import { zipDataStart } from './archives/zip.js';
-import { inspectParts } from './origin.js';
+import { zipDataStart, ZipEntryError } from './archives/zip.js';
+import { inspectParts, readSpan } from './origin.js';
 import { publicIssue, Problem } from './util.js';
 
-function canServe(name, entry) {
-  return (
-    entry.method === 0 &&
-    !entry.encrypted &&
-    !entry.incomplete &&
-    Number.isSafeInteger(entry.size) &&
-    entry.size >= 0 &&
-    name.length > 0 &&
-    name.length <= 4096 &&
-    name.isWellFormed() &&
-    !/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/.test(name)
-  );
+function unavailable(name, entry) {
+  if (entry.encrypted) return 'encrypted';
+  if (entry.incomplete) return 'incomplete';
+  if (entry.method !== 0) return 'compressed';
+  if (!Number.isSafeInteger(entry.size) || entry.size < 0 ||
+      !name || name.length > 4096 || !name.isWellFormed() ||
+      /[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/.test(name))
+    return 'invalid';
+}
+
+function emptyArchive(omitted, truncated) {
+  if (truncated) return 'No readable files were found before the scan limit. Try a smaller archive.';
+  if (omitted.incomplete) return 'The archive is incomplete. Include all the parts in order, or get a fresh copy.';
+  if (omitted.encrypted) return 'The files are encrypted. Ask for an archive without a password, saved in Store mode.';
+  if (omitted.compressed) return 'The files are compressed. To stream them, create a new archive with compression set to Store (no compression).';
+  if (omitted.invalid) return 'The files have unreadable names or sizes. Try a new copy of the archive.';
+  return 'This archive is empty. Choose one that contains files.';
+}
+
+async function resolveEntry(source, entry) {
+  const start = await zipDataStart(source, entry);
+  if (!Number.isSafeInteger(start) || start + entry.size > source.dataEnd)
+    throw new ZipEntryError('This file is incomplete. Include every part of the archive.');
+  entry.data = start;
 }
 
 export class ArchiveRoom extends DurableObject {
@@ -69,10 +81,13 @@ export class ArchiveRoom extends DurableObject {
     const parts = await orderParts(sources, samples, deadline);
     const index = await scanArchive(parts, samples, deadline);
     const files = [];
+    const omitted = { encrypted: 0, compressed: 0, incomplete: 0, invalid: 0 };
     let skipped = 0,
       total = 0;
     for (const [name, en] of index.entries) {
-      if (!canServe(name, en)) {
+      const reason = unavailable(name, en);
+      if (reason) {
+        omitted[reason]++;
         skipped++;
         continue;
       }
@@ -82,6 +97,24 @@ export class ArchiveRoom extends DurableObject {
     }
     if (files.length > 8000)
       throw new Problem(422, 'This archive has over 8,000 files. Try a smaller archive.');
+    if (!files.length) throw new Problem(422, emptyArchive(omitted, index.truncated));
+    // A central directory can be intact even if the host cannot serve the media.
+    // Check one video before advertising playback. Other offsets resolve on demand.
+    const first = files.find(([name, en]) => en.size && /\.(mp4|m4v|mkv|webm|mov|ogv)$/i.test(name));
+    if (first && first[1].data === null) {
+      const source = { ...index, parts, signal: deadline };
+      const entry = first[1];
+      try {
+        await resolveEntry(source, entry);
+        await readSpan(source, entry.data, entry.data);
+      } catch (error) {
+        if (files.length === 1 || !(error instanceof ZipEntryError)) throw error;
+        files.splice(files.indexOf(first), 1);
+        omitted[error.reason]++;
+        skipped++;
+        total -= entry.size;
+      }
+    }
     const info = {
       parts,
       sizes: index.sizes,
@@ -90,6 +123,7 @@ export class ArchiveRoom extends DurableObject {
       title: originName(samples.get(parts[0]), parts[0]) || 'Archive',
       count: files.length,
       skipped,
+      omitted,
       partial: !!index.truncated,
       total,
       stamp: crypto.randomUUID(),
@@ -141,6 +175,7 @@ export class ArchiveRoom extends DurableObject {
         title: i.title,
         count: i.count,
         skipped: i.skipped,
+        omitted: i.omitted,
         partial: i.partial,
         total: i.total,
         files: rows.slice(0, PAGE_SIZE).map((r) => ({ name: r.name, size: JSON.parse(r.detail).size })),
@@ -162,9 +197,7 @@ export class ArchiveRoom extends DurableObject {
         );
       const entry = JSON.parse(row.detail);
       if (entry.data === null) {
-        entry.data = await zipDataStart(i, entry);
-        if (!Number.isSafeInteger(entry.data) || entry.data + entry.size > i.dataEnd)
-          throw new Problem(422, 'This file is incomplete. Include every part of the archive.');
+        await resolveEntry(i, entry);
         this.sql.exec(
           'UPDATE files SET detail=? WHERE name=? AND EXISTS(SELECT 1 FROM archive WHERE json_extract(info,?)=?)',
           JSON.stringify(entry),

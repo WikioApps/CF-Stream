@@ -1,26 +1,56 @@
 import { MB, Problem, sleep, sourceUrl } from './util.js';
 
-const CHANGED = 'The source file changed. Reopen the archive to refresh the file list.';
+const CHANGED = 'The file changed while it was open. Submit the original link again.';
+const PREVIEW =
+  'This link opens a web page. Copy the file’s download link that works without signing in.';
+const NO_RANGES =
+  'The host only sends the whole file. Use a download link that supports byte ranges.';
+const TIMEOUT = 'The file host took too long to respond. Try again in a moment.';
+// Leave headroom for other requests in the same Worker invocation. All metadata
+// reads for a single scan share its deadline, including retries and redirects.
+const scanBudgets = new WeakMap();
+const fetchLimit = 40;
 
-function upstreamError(status) {
-  if ([401, 403, 404, 410].includes(status))
+function upstreamError(status, range, known) {
+  if (status === 401)
+    return new Problem(403, 'This host requires sign-in. Use a public download link.');
+  if (status === 403)
     return new Problem(
-      410,
-      'The source link has expired or the file is private. Send a fresh direct link.',
+      403,
+      'The host denied access. Check sharing permissions or get a fresh download link.',
     );
-  if (status === 200)
+  if (status === 404)
     return new Problem(
-      422,
-      'This host serves the whole file. Use a direct link that supports byte ranges.',
+      404,
+      'The host couldn’t find this file. Check that it hasn’t been moved or deleted.',
     );
-  if (status === 429) return new Problem(429, 'The file host is busy. Please try again in a moment.');
-  if (status === 416 || status === 412) return new Problem(409, CHANGED);
-  return new Problem(502, 'The file host did not send the requested bytes. Please try again.');
+  if (status === 410)
+    return new Problem(410, 'This download is no longer available. Get a new link from the host.');
+  if (status === 429)
+    return new Problem(
+      429,
+      'The host is limiting downloads. Wait a few minutes before trying again.',
+    );
+  if (status === 408 || status === 504) return new Problem(504, TIMEOUT);
+  if (status === 416 && /^bytes\s+\*\/0$/i.test(range))
+    return new Problem(422, 'The file is empty. Check the original download.');
+  if (known && (status === 412 || status === 416)) return new Problem(409, CHANGED);
+  if (status >= 500)
+    return new Problem(502, 'The file host is unavailable. Try again in a few minutes.');
+  return new Problem(422, 'The host rejected this download. Check the full link or get a new one.');
 }
 
-async function openRange(input, start, end, signal, expected) {
+async function openRange(input, start, end, signal, expected, budget) {
   let url = sourceUrl(input);
-  for (let hop = 0; hop <= 4; hop++) {
+  const visited = new Set();
+  while (!visited.has(url) && visited.size < 5) {
+    if (budget.left <= 0)
+      throw new Problem(
+        422,
+        'Too many requests to the file host. Try a direct link or a smaller archive.',
+      );
+    budget.left--;
+    visited.add(url);
     const ac = new AbortController();
     const timeout = setTimeout(() => ac.abort(), 10000);
     let res;
@@ -32,108 +62,160 @@ async function openRange(input, start, end, signal, expected) {
       });
     } catch (error) {
       if (signal?.aborted) throw error;
-      throw new Problem(502, 'The file host did not respond. Check the source link or try again.');
+      if (ac.signal.aborted) throw new Problem(504, TIMEOUT);
+      throw new Problem(502, 'Couldn’t reach the file host. Check the address or try again later.');
     } finally {
       clearTimeout(timeout);
     }
-    if ([301, 302, 303, 307, 308].includes(res.status)) {
-      const target = res.headers.get('Location');
+    const { headers, status } = res;
+    if ([301, 302, 303, 307, 308].includes(status)) {
       await res.body?.cancel();
-      if (!target) break;
-      const next = new URL(target, url);
+      const target = headers.get('Location');
+      const next = target && URL.parse(target, url);
+      if (!next) throw new Problem(422, 'The redirect is broken. Copy the final download link.');
       if (url.startsWith('https:') && next.protocol === 'http:')
-        throw new Problem(422, 'The source redirects to an insecure link. Use a direct HTTPS link.');
+        throw new Problem(
+          422,
+          'The source redirects to an insecure link. Use a direct HTTPS link.',
+        );
       url = sourceUrl(next.href);
       continue;
     }
-    if (res.status !== 206) {
+    try {
+      const range = headers.get('Content-Range') || '';
+      if (status !== 200 && status !== 206) throw upstreamError(status, range, expected);
+      if (/^(text\/html|application\/xhtml\+xml)\b/i.test(headers.get('Content-Type')))
+        throw new Problem(422, PREVIEW);
+      const length = headers.has('Content-Length') ? Number(headers.get('Content-Length')) : null;
+      if (length === 0) throw new Problem(422, 'The file is empty. Check the original download.');
+      // Some hosts return 200 for a request covering the entire object, but 206 for seeks.
+      if (status === 200 && (start !== 0 || !length || length > end + 1 || range))
+        throw new Problem(422, NO_RANGES);
+      if (!['', 'identity'].includes((headers.get('Content-Encoding') || '').toLowerCase()))
+        throw new Problem(
+          422,
+          'The host compresses downloads in transit. Use a link that serves the original file bytes.',
+        );
+
+      const match = /^bytes\s+(\d+)-(\d+)\/(\d+)$/i.exec(range);
+      const size = status === 200 ? length : Number(match?.[3]);
+      const last = status === 200 ? size - 1 : Number(match?.[2]);
+      const etag = headers.get('ETag'),
+        modified = headers.get('Last-Modified');
+      if (
+        !res.body ||
+        !Number.isSafeInteger(size) ||
+        !Number.isSafeInteger(last) ||
+        (status === 206 && Number(match?.[1]) !== start) ||
+        last < start ||
+        last > end ||
+        last >= size ||
+        (length !== null && length !== last - start + 1) ||
+        etag?.length > 4096 ||
+        modified?.length > 128
+      )
+        throw new Problem(
+          422,
+          'The host returned an invalid byte range. Try a different download link.',
+        );
+      if (
+        expected &&
+        (size !== expected.size ||
+          (expected.etag && etag !== expected.etag) ||
+          (expected.modified && modified !== expected.modified))
+      )
+        throw new Problem(409, CHANGED);
+      return { response: res, last, size, etag, modified, hops: visited.size };
+    } catch (error) {
       await res.body?.cancel();
-      throw upstreamError(res.status);
+      throw error;
     }
-    const match = /^bytes (\d+)-(\d+)\/(\d+)$/i.exec(res.headers.get('Content-Range') || '');
-    const size = match ? Number(match[3]) : 0;
-    const length = Math.min(end, size - 1) - start + 1;
-    const etag = res.headers.get('ETag'),
-      modified = res.headers.get('Last-Modified');
-    if (
-      !match ||
-      !Number.isSafeInteger(size) ||
-      size <= 0 ||
-      etag?.length > 4096 ||
-      modified?.length > 128 ||
-      Number(match[1]) !== start ||
-      Number(match[2]) !== start + length - 1 ||
-      length <= 0 ||
-      !res.body ||
-      (res.headers.has('Content-Length') && Number(res.headers.get('Content-Length')) !== length) ||
-      !['', 'identity'].includes((res.headers.get('Content-Encoding') || '').toLowerCase())
-    ) {
-      await res.body?.cancel();
-      throw new Problem(422, 'This host returned an incorrect byte range. Try another direct link.');
-    }
-    if (
-      expected &&
-      (size !== expected.size ||
-        (expected.etag && etag !== expected.etag) ||
-        (expected.modified && modified !== expected.modified))
-    ) {
-      await res.body?.cancel();
-      throw new Problem(409, CHANGED);
-    }
-    return res;
   }
-  throw new Problem(422, 'The source redirects too many times. Use its final download link.');
+  throw new Problem(422, 'Too many redirects. Copy the final download link from the file host.');
 }
 
-async function rangeFetch(url, start, end, signal, expected) {
+async function rangeFetch(url, start, end, signal, expected, budget) {
   try {
-    return await openRange(url, start, end, signal, expected);
+    return await openRange(url, start, end, signal, expected, budget);
   } catch (error) {
     if (signal?.aborted || error.status !== 502) throw error;
     await sleep(220);
-    return openRange(url, start, end, signal, expected);
+    return openRange(url, start, end, signal, expected, budget);
   }
 }
 
-// Limit metadata reads through the last byte. Media transfers have their own client signal.
+// Limit metadata reads through the last byte, including capped responses from the CDN.
 export async function readPart(url, start, end, identity, deadline) {
   const timeout = AbortSignal.timeout(15_000);
   const signal = deadline ? AbortSignal.any([deadline, timeout]) : timeout;
+  const budget = scanBudgets.get(deadline) || { left: fetchLimit };
+  if (deadline) scanBudgets.set(deadline, budget);
   try {
-    const response = await rangeFetch(url, start, end, signal, identity);
-    const size = Number(response.headers.get('Content-Range').split('/')[1]);
-    const bytes = await readBytes(response, Math.min(end + 1, size) - start);
+    let part = await rangeFetch(url, start, end, signal, identity, budget);
+    const { response, size, etag, modified } = part;
+    const expected = { size, etag, modified };
+    const bytes = new Uint8Array(Math.min(end + 1, size) - start);
+    for (let offset = start, reads = 1; ; reads++) {
+      await readBytes(part.response, bytes.subarray(offset - start, part.last + 1 - start));
+      offset = part.last + 1;
+      if (offset === start + bytes.length) break;
+      if (reads >= 4)
+        throw new Problem(
+          422,
+          'The host limits each request to too few bytes to read this archive. Try a different host.',
+        );
+      part = await rangeFetch(url, offset, end, signal, expected, budget);
+    }
+    if (!identity && start === 0) {
+      if (
+        /^\s*<(?:!doctype\s+html|html|head|body)\b/i.test(
+          new TextDecoder().decode(bytes.subarray(0, 150)),
+        )
+      )
+        throw new Problem(422, PREVIEW);
+      if (response.status === 200 && size > 1) {
+        const probe = await rangeFetch(url, 0, 0, signal, expected, budget);
+        await probe.response.body.cancel();
+      }
+    }
     return { bytes, size, headers: response.headers };
   } catch (error) {
-    if (signal.aborted) throw new Problem(504, 'The file host took too long. Try again.');
+    if (signal.aborted) throw new Problem(504, TIMEOUT);
     throw error;
   }
 }
 
-async function readBytes(res, expected) {
-  const reader = res.body.getReader(),
-    bytes = new Uint8Array(expected);
+async function readBytes(res, bytes) {
+  const reader = res.body.getReader();
   let offset = 0;
   try {
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
-      if (offset + value.length > expected)
+      if (offset + value.length > bytes.length)
         throw new Problem(502, 'The file host sent more bytes than requested.');
       bytes.set(value, offset);
       offset += value.length;
     }
   } catch (e) {
     await reader.cancel().catch(() => {});
-    throw e;
+    if (e instanceof Problem) throw e;
+    throw new Problem(502, 'The connection to the file host was interrupted. Try again.');
   }
-  if (offset !== expected) throw new Problem(502, 'The transfer stopped early. Please try again.');
-  return bytes;
+  if (offset !== bytes.length) throw new Problem(502, 'The transfer stopped early. Try again.');
 }
 export async function inspectParts(parts, signal) {
   const info = await Promise.all(
-    parts.map(async (url) => {
-      const { bytes: head, headers, size } = await readPart(url, 0, 1023, null, signal);
+    parts.map(async (url, i) => {
+      const {
+        bytes: head,
+        headers,
+        size,
+      } = await readPart(url, 0, 1023, null, signal).catch((error) => {
+        if (parts.length > 1 && error instanceof Problem)
+          throw new Problem(error.status, 'Link ' + (i + 1) + ' — ' + error.message);
+        throw error;
+      });
       return [
         url,
         {
@@ -240,30 +322,48 @@ export function entrySegments(parts, sizes, en, start, end) {
   return segs;
 }
 
-export async function mediaBody(parts, identities, length, request, ctx) {
+export async function mediaBody(parts, identities, length, request, ctx, allowPartial) {
   const ac = new AbortController();
   const signal = AbortSignal.any([request.signal, ac.signal]);
-  const open = ([url, start, end, index]) => rangeFetch(url, start, end, signal, identities[index]);
+  const budget = { left: fetchLimit };
+  const open = ([url, start, end, index]) =>
+    rangeFetch(url, start, end, signal, identities[index], budget);
   const first = await open(parts[0]);
-  if (parts.length === 1 && first.headers.has('Content-Length')) return first.body;
+  const [url, start, end, index] = parts[0];
+  const chunk = first.last - start + 1;
+  // A player can seek again at the next byte. Whole-file downloads must stay complete.
+  if (first.last < end && allowPartial) {
+    length = chunk;
+    parts = [[url, start, first.last, index]];
+  } else if (Math.ceil((end - first.last) / chunk) * first.hops + parts.length - 1 > budget.left) {
+    await first.response.body.cancel();
+    throw new Problem(
+      422,
+      'The host limits how much can be downloaded at once. Try playback or use another host.',
+    );
+  }
+  if (chunk === length && first.response.headers.has('Content-Length'))
+    return { body: first.response.body, length };
   const output = new FixedLengthStream(length);
   const run = async () => {
-    let response = first,
+    let current = first,
       next;
     try {
       for (let i = 0; i < parts.length; i++) {
+        const [url, , end, index] = parts[i];
+        if (current.last < end) parts.splice(i + 1, 0, [url, current.last + 1, end, index]);
         next = i + 1 < parts.length ? open(parts[i + 1]) : null;
         next?.catch(() => {});
-        await response.body.pipeTo(output.writable, { preventClose: true, signal });
-        if (next) response = await next;
+        await current.response.body.pipeTo(output.writable, { preventClose: true, signal });
+        if (next) current = await next;
       }
       await output.writable.close();
     } catch (error) {
       ac.abort();
       await output.writable.abort(error).catch(() => {});
-      if (next) await next.then((r) => r.body?.cancel()).catch(() => {});
+      if (next) await next.then((r) => r.response.body.cancel()).catch(() => {});
     }
   };
   ctx.waitUntil(run());
-  return output.readable;
+  return { body: output.readable, length };
 }

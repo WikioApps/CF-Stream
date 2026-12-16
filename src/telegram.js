@@ -1,6 +1,5 @@
-import { attachArchive } from './access.js';
-import { nameFromUrl } from './archives/index.js';
-import { botToken, desk, MAX_LINKS } from './config.js';
+import { resolveArchive } from './access.js';
+import { botToken, desk, LINK_HOURS, MAX_LINKS } from './config.js';
 import { enc, leaf, Problem, sleep, sourceUrl } from './util.js';
 import { botName, telegram, webhookSecret } from './webhook.js';
 
@@ -24,52 +23,105 @@ function send(env, msg, content) {
   return telegram(env, 'sendMessage', payload);
 }
 
-function edit(env, msg, content) {
-  return telegram(env, 'editMessageText', {
-    chat_id: msg.chat.id,
-    message_id: msg.message_id,
-    ...content,
-  });
+async function edit(env, msg, content) {
+  const payload = { chat_id: msg.chat.id, message_id: msg.message_id, ...content };
+  try {
+    return await telegram(env, 'editMessageText', payload);
+  } catch (error) {
+    // Repeating an edit is safe even if the first response got lost.
+    if (error.status && error.status < 500) throw error;
+    await sleep(350);
+    return telegram(env, 'editMessageText', payload, false);
+  }
 }
 
 const website = (base) => link('Open website', base + '/', 'primary');
-const helpButton = { text: 'Help', callback_data: 'help' };
-const actions = (base) => [website(base), helpButton];
+const button = (text, callback_data) => ({ text, callback_data });
+const actions = (base) => [website(base), button('Help', 'help')];
+const section = (heading, body) => '*' + md(heading) + '*\n' + md(body);
 
-function guide(base, group, help) {
-  if (!help) {
-    const instruction = group
-      ? 'Reply to an archive link with /open. Anyone in this chat can browse the files.'
-      : 'Send a direct ZIP, 7z, RAR or TAR link to play a video or download individual files.';
-    return card('*CF Stream*\n\n' + md(instruction), actions(base));
+function guide(base, group, page) {
+  const back = [button('Back to help', 'help'), website(base)];
+  if (page === 'links')
+    return card(
+      [
+        section(
+          'Direct downloads',
+          'Open it in a private browser tab. The file should download without a sign-in or preview page.',
+        ),
+        section(
+          'Byte ranges',
+          'The server must accept byte ranges so the player can read one part of the file at a time.',
+        ),
+        section(
+          'Supported archives',
+          'Use plain TAR, or ZIP, RAR or 7z saved in Store mode (no compression). Password-protected files are skipped.',
+        ),
+      ].join('\n\n'),
+      back,
+    );
+  if (page === 'playback')
+    return card(
+      [
+        section(
+          'No Play button?',
+          'Tap Browse files. Look for Play beside an MP4, M4V, MOV, MKV, WebM or OGV video.',
+        ),
+        section(
+          'Video won’t start?',
+          'Try Compatibility player below the video. If the browser can’t decode it, download the file and open it in your usual player.',
+        ),
+        section(
+          'Link expired?',
+          'Send the original archive link again. If that link has also expired, ask the sender for a fresh one.',
+        ),
+      ].join('\n\n'),
+      back,
+    );
+  if (page === 'help') {
+    const open = group
+      ? 'Reply to the message with /open, or type /open before the link.'
+      : 'Paste a direct download link or reply to one with /open.';
+    return card(
+      [
+        section(
+          'Open an archive',
+          open + ' You can send up to ' + MAX_LINKS + ' separate links together.',
+        ),
+        section(
+          'Split archives',
+          'Tap /parts and send the links in order, one per line. Already sent them together? Reply to that message with /parts.',
+        ),
+        section(
+          'Sharing',
+          'Anyone with a result link can open the whole archive for up to ' +
+            LINK_HOURS +
+            ' hours.',
+        ),
+      ].join('\n\n'),
+      [button('Which links work?', 'links'), button('Playback help', 'playback')],
+      [button('Back', 'start'), website(base)],
+    );
   }
   const open = group
-    ? 'Reply to an archive link with /open, or send /open followed by the links.'
-    : 'Paste a direct download link or reply to it with /open.';
+    ? 'Reply to a ZIP, RAR, 7z or TAR link with /open. Everyone here can then browse the files.'
+    : 'Send me a ZIP, RAR, 7z or TAR download link. I’ll list the files so you can play a video or save just the file you need.';
   return card(
-    [
-      '*Open files*',
-      md(open + ' Send up to ' + MAX_LINKS + ' links together for separate archives.'),
-      '',
-      '*Split archives*',
-      md(
-        'Send /parts followed by all the links in order. If they’re already in one message, reply to it with /parts.',
-      ),
-      '',
-      '*Supported formats*',
-      md(
-        'Use plain TAR or an unencrypted ZIP, RAR or 7z archive in Store mode. The host must support byte ranges.',
-      ),
-    ].join('\n'),
-    [website(base), { text: 'Back', callback_data: 'start' }],
+    '*CF Stream*\n\n' +
+      md(open) +
+      '\n\n' +
+      md('If the archive has several parts, start with /parts.'),
+    actions(base),
   );
 }
 
 // ForceReply lets someone tap a menu command first, then paste the links in a new message.
 const prompts = {
-  open: 'Reply with a direct download link to a ZIP, 7z, RAR or TAR archive.',
+  open: 'Reply with the direct download link. It should open without signing in.',
   parts:
-    'Reply with all the parts in order, one link per line. Include 2 to ' + MAX_LINKS + ' links.',
+    'Reply with all the parts in order, one link per line. Send 2 to ' +
+    MAX_LINKS +
+    ' links together.',
 };
 
 async function replyCommand(env, reply) {
@@ -85,19 +137,27 @@ function messageLinks(msg) {
   const links = [];
   for (const entity of msg.entities || msg.caption_entities || []) {
     if (entity.type === 'text_link') links.push(entity.url);
-    if (entity.type === 'url') links.push(text.slice(entity.offset, entity.offset + entity.length));
+    if (entity.type === 'url') {
+      const end = entity.offset + entity.length;
+      let url = text.slice(entity.offset, end);
+      // Telegram can stop a URL entity at a pasted Markdown-escaped query separator.
+      if (url.includes('?') && /\\&/.test(text.slice(end - 1, end + 2)))
+        url += text.slice(end).match(/^[^\s<>]*/)[0];
+      links.push(url);
+    }
   }
   if (links.length) return links;
-  return (text.match(/https?:\/\/[^\s<>]+/gi) || []).map((s) => s.replace(/[.,;]+$/, ''));
+  const plain = text.replace(/\[[^\]\n]*\]\((https?:\/\/[^\s<>]+)\)/gi, '$1');
+  return (plain.match(/https?:\/\/[^\s<>]+/gi) || []).map((s) => s.replace(/[.,;]+$/, ''));
 }
 
-function label(name, max = 100) {
+function label(name, max = 58) {
   const chars = [
     ...leaf(name || 'Archive')
       .replace(/[\u202a-\u202e\u2066-\u2069]/g, '')
       .trim(),
   ];
-  if (chars.length > max) chars.splice(max - 10, chars.length - max + 1, '…');
+  if (chars.length > max) chars.splice(max - 13, chars.length - max + 1, '…');
   return chars.join('') || 'Archive';
 }
 
@@ -114,17 +174,33 @@ function size(bytes) {
 function expiry(timestamp) {
   // Telegram renders the date in the reader's time zone. Older clients get UTC.
   const utc = new Date(timestamp * 1000).toUTCString().slice(5, 22) + ' UTC';
-  return 'Expires ![' + utc + '](tg://time?unix=' + timestamp + '&format=dt)';
+  return '![' + utc + '](tg://time?unix=' + timestamp + '&format=dt)';
+}
+
+function episode(name) {
+  const match =
+    /(?:^|[^a-z0-9])(?:s(\d{1,3})[ ._-]*)?e(?:p(?:isode)?)?[ ._-]*(\d{1,4})(?!\d)/i.exec(
+      leaf(name),
+    );
+  if (!match) return;
+  const season = match[1] ? 'S' + match[1].padStart(2, '0') : '';
+  return season + 'E' + match[2].padStart(2, '0');
 }
 
 function mediaActions(url, index) {
   const solo = index.count === 1 && !index.partial;
-  const videos = index.files.filter((file) => /\.(mp4|m4v|mkv|webm|mov|ogv)$/i.test(file.name));
-  const play = (file, text, style) => {
+  const videos = index.files.filter(
+    (file) => file.size !== 0 && /\.(mp4|m4v|mkv|webm|mov|ogv)$/i.test(file.name),
+  );
+  // Long encoded folder names can exhaust Telegram's inline keyboard budget.
+  let remaining = 7600;
+  function play(file, text, style) {
     const player = new URL(url);
     player.searchParams.set('file', file.name);
-    return player.href.length <= 1800 ? link(text, player.href, style) : null;
-  };
+    if (player.href.length > Math.min(1800, remaining)) return null;
+    remaining -= player.href.length;
+    return link(text, player.href, style);
+  }
   if (solo || (videos.length === 1 && !index.next && !index.partial)) {
     const file = solo ? index.files[0] : videos[0];
     const download = new URL(url);
@@ -142,105 +218,141 @@ function mediaActions(url, index) {
       );
     return { file, buttons: row.filter(Boolean) };
   }
-  const shortcuts = videos
-    .slice(0, 3)
-    .map((file, i) => play(file, 'Play ' + (i + 1) + ' · ' + label(file.name, 32)));
-  return { shortcuts: shortcuts.filter(Boolean) };
+
+  // A common show name can fill a button before the episode number appears.
+  const episodes = videos.map((file) => episode(file.name));
+  const series =
+    videos.length > 1 && episodes.every(Boolean) && new Set(episodes).size === videos.length;
+  const shortcuts = [];
+  if (series) {
+    const order = new Intl.Collator('en', { numeric: true });
+    const sorted = videos
+      .map((file, i) => ({ file, id: episodes[i] }))
+      .sort((a, b) => order.compare(a.id, b.id));
+    const buttons = sorted
+      .slice(0, 10)
+      .map(({ file, id }) => play(file, 'Play ' + id))
+      .filter(Boolean);
+    for (let i = 0; i < buttons.length; i += 2) shortcuts.push(buttons.slice(i, i + 2));
+  } else {
+    for (const [i, file] of videos.slice(0, 3).entries()) {
+      const title = episodes[i] || label(file.name, 28);
+      const shortcut = play(file, 'Play ' + (i + 1) + ' · ' + title);
+      if (shortcut) shortcuts.push([shortcut]);
+    }
+  }
+  return { shortcuts };
 }
 
 function archiveCard(base, item) {
-  const { url, index, expires, name, parts } = item;
-  const title = '*' + md(label(index?.title || name)) + '*';
-  if (index?.error) {
-    const retry = index.status >= 500 || [409, 429].includes(index.status);
-    return card(title + '\n\n' + md(index.error), [
+  const { url, index, expires, parts } = item;
+  if (index.error) {
+    const retry = url && (index.status >= 500 || [409, 429].includes(index.status));
+    return card(section('Couldn’t open the archive', index.error), [
       retry ? link('Retry in browser', url, 'primary') : website(base),
-      { text: 'Help', callback_data: 'formats' },
+      button('Link help', 'formats'),
     ]);
   }
-  const lines = [title];
-  const rows = [];
-  const { file, buttons, shortcuts } = index ? mediaActions(url, index) : {};
-  if (index) {
-    const details = [index.count + (index.count === 1 ? ' file' : ' files'), size(index.total)];
-    if (parts > 1) details.unshift(parts + ' parts');
-    if (index.skipped) details.push(index.skipped + ' skipped');
-    if (index.partial) details.push('Partial list');
-    lines.push(md(details.join(' · ')));
-    if (file) lines.push(md(label(file.name)));
-  } else {
-    lines.push(parts > 1 ? 'Checking ' + parts + ' parts…' : 'Reading the file list…');
+
+  const { file, buttons, shortcuts } = mediaActions(url, index);
+  const details = [index.count + (index.count === 1 ? ' file' : ' files'), size(index.total)];
+  if (parts > 1) details.unshift(parts + ' parts');
+  const lines = [section(label(index.title), details.join(' · '))];
+  if (file && label(file.name) !== label(index.title)) lines.push(md(label(file.name)));
+  if (file?.size === 0) lines.push(md('This file is empty.'));
+  if (index.skipped) {
+    const reasons = Object.entries(index.omitted || {})
+      .filter(([, count]) => count)
+      .map(([reason, count]) => count + ' ' + reason);
+    lines.push(md([index.skipped + ' skipped', reasons.join(', ')].filter(Boolean).join(' · ')));
   }
-  lines.push(expiry(expires));
+  if (index.partial) lines.push(md('The scan stopped early. Some files may be missing.'));
+  lines.push('Expires ' + expiry(expires));
+  const rows = [];
   if (buttons?.length) rows.push(buttons);
   const browse = [link('Browse files', url, rows.length ? undefined : 'primary')];
   if (url.length <= 256) browse.push({ text: 'Copy link', copy_text: { text: url } });
-  rows.push(browse);
-  for (const shortcut of shortcuts || []) rows.push([shortcut]);
+  rows.push(browse, ...(shortcuts || []));
   return card(lines.join('\n'), ...rows);
 }
 
 function results(base, items) {
   if (items.length === 1) return archiveCard(base, items[0]);
   const choices = [],
-    failures = [];
-  for (const [i, item] of items.entries()) {
-    const title = i + 1 + '. ' + label(item.index?.title || item.name, 36);
-    if (item.index?.error) failures.push('*' + md(title) + '*\n' + md(item.index.error));
-    else choices.push([link(title, item.url)]);
+    failures = new Map(),
+    expiries = [];
+  for (const { number, index, url, expires } of items) {
+    if (index.error) {
+      const numbers = failures.get(index.error) || [];
+      numbers.push(number);
+      failures.set(index.error, numbers);
+    } else {
+      choices.push([link(number + '. ' + label(index.title, 36), url)]);
+      expiries.push(expires);
+    }
   }
-  const heading = !failures.length
-    ? items.length + ' archives'
-    : choices.length
-      ? choices.length + ' of ' + items.length + ' archives ready'
+  const count = choices.length;
+  const heading = !failures.size
+    ? count + ' archives'
+    : count
+      ? count + ' of ' + items.length + ' archives ready'
       : 'Couldn’t open these archives';
   const lines = ['*' + heading + '*'];
-  if (!items[0].index) lines.push('Reading the file lists…');
-  if (choices.length) lines.push(expiry(items[0].expires));
-  else choices.push(actions(base));
-  if (failures.length) lines.push('', failures.join('\n\n'));
+  if (count) {
+    const earliest = Math.min(...expiries);
+    lines.push(
+      (earliest < Math.max(...expiries) ? 'Earliest expiry ' : 'Expires ') + expiry(earliest),
+    );
+  } else choices.push(actions(base));
+  for (const [reason, numbers] of failures) {
+    const ids = (numbers.length === 1 ? 'Link ' : 'Links ') + numbers.join(', ');
+    lines.push('', section(ids, reason));
+  }
   return card(lines.join('\n'), ...choices);
 }
 
-async function readArchive(item) {
-  let index;
+async function readArchive(env, base, { number, parts, index }) {
+  if (index) return { number, index };
+  const item = { number, parts: parts.length };
   try {
-    index = await item.stub.page(0, '');
-  } catch {
-    index = { status: 503, error: 'The file list could not be loaded. Try again in your browser.' };
+    const archive = await resolveArchive(env, parts, base);
+    item.url = base + archive.url;
+    item.expires = archive.expires;
+    item.index = await archive.stub.page(0, '');
+    if (item.expires <= Date.now() / 1000)
+      throw new Problem(
+        410,
+        'The link expired while I was reading it. Send a fresh download link.',
+      );
+    if (!item.index.error && !item.index.count)
+      throw new Problem(
+        422,
+        item.index.skipped
+          ? 'Use plain TAR or a password-free archive in Store mode (no compression).'
+          : 'This archive is empty. Send a different link.',
+      );
+  } catch (error) {
+    item.index =
+      error instanceof Problem
+        ? { status: error.status, error: error.message }
+        : { status: 503, error: 'I couldn’t get the file list. Try again in a moment.' };
   }
-  if (index.count === 0) {
-    const error =
-      index.skipped || index.partial
-        ? 'Use an unencrypted archive saved in Store mode (no compression). For split archives, include every part.'
-        : 'This archive is empty. Send a different link.';
-    index = { status: 422, error };
-  }
-  return { ...item, index };
+  return item;
 }
 
-async function publish(env, ctx, msg, base, sets) {
-  const items = await Promise.all(
-    sets.map(async (parts) => {
-      const archive = await attachArchive(env, parts);
-      return {
-        ...archive,
-        name: nameFromUrl(parts[0]),
-        url: base + archive.url,
-        parts: parts.length,
-      };
-    }),
-  );
-  // Fast results need a single API call. Slow sources keep their working links while scanning.
-  const scan = Promise.all(items.map(readArchive));
+async function publish(env, ctx, msg, base, items) {
+  // Only offer actions after the catalog confirms which files are available.
+  const scan = Promise.all(items.map((item) => readArchive(env, base, item)));
   const ready = await Promise.race([scan, sleep(650)]);
-  const sent = await send(env, msg, results(base, ready || items));
-  if (!ready)
-    ctx.waitUntil(
-      scan
-        .then((complete) => edit(env, sent, results(base, complete)))
-        .catch(() => console.warn('archive_card_update_failed')),
-    );
+  if (ready) return send(env, msg, results(base, ready));
+  const progress =
+    items.length > 1 ? 'Checking ' + items.length + ' links…' : 'Reading the file list…';
+  const sent = await send(env, msg, { text: progress });
+  ctx.waitUntil(
+    scan
+      .then((complete) => edit(env, sent, results(base, complete)))
+      .catch(() => console.warn('archive_card_update_failed')),
+  );
 }
 
 async function processUpdate(env, ctx, update, base) {
@@ -251,12 +363,12 @@ async function processUpdate(env, ctx, update, base) {
       return telegram(env, 'answerCallbackQuery', {
         callback_query_id: callback.id,
         show_alert: true,
-        text: 'Send a direct link that works without signing in. Use plain TAR or an unencrypted ZIP, RAR or 7z archive in Store mode. Send all parts together with /parts.',
+        text: 'Try the download in a private tab. It should start without signing in. Use plain TAR or an unencrypted ZIP, RAR or 7z in Store mode. The host must support byte ranges.',
       });
     await telegram(env, 'answerCallbackQuery', { callback_query_id: callback.id });
     const msg = callback.message;
-    if (msg?.chat && ['help', 'start'].includes(callback.data))
-      await edit(env, msg, guide(base, msg.chat.type !== 'private', callback.data === 'help'));
+    if (msg?.chat && ['help', 'start', 'links', 'playback'].includes(callback.data))
+      await edit(env, msg, guide(base, msg.chat.type !== 'private', callback.data));
     return;
   }
   const msg = update.message;
@@ -277,11 +389,12 @@ async function processUpdate(env, ctx, update, base) {
       ),
     );
   }
-  if (command === 'start' || command === 'help')
-    return send(env, msg, guide(base, group, command === 'help'));
+  if (command === 'start' || command === 'help') return send(env, msg, guide(base, group, command));
   const hint = (text) => send(env, msg, card(md(text), actions(base)));
   if (command && !commands.has(command))
-    return hint('Send a direct archive link. Use /parts for a split archive.');
+    return hint(
+      'I don’t recognize that command. Send the archive link directly, or tap /parts for a split archive.',
+    );
 
   let links = messageLinks(msg);
   if (!links.length && command) links = messageLinks(msg.reply_to_message);
@@ -295,18 +408,43 @@ async function processUpdate(env, ctx, update, base) {
           command === 'parts' ? 'One link per part' : 'Paste an archive link',
       },
     });
-  if (!links.length) return hint('Paste the direct download link for a ZIP, 7z, RAR or TAR file.');
-  if (links.length > MAX_LINKS) return hint('Send up to ' + MAX_LINKS + ' links at a time.');
-  let sources;
-  try {
-    sources = [...new Set(links.map(sourceUrl))];
-  } catch (error) {
-    if (error instanceof Problem) return hint(error.message);
-    throw error;
+  if (!links.length) {
+    if (msg.document || msg.video)
+      return hint('I can only read files from a public download link. Send the archive URL here.');
+    return hint('Paste a direct download link to a ZIP, RAR, 7z or TAR file.');
   }
-  if (command === 'parts' && (sources.length < 2 || sources.length !== links.length))
-    return hint('Send /parts with at least two different links. Include each part only once.');
-  await publish(env, ctx, msg, base, command === 'parts' ? [sources] : sources.map((url) => [url]));
+  const split = command === 'parts';
+  const sources = new Set(),
+    items = [];
+  for (const [i, value] of links.entries()) {
+    const number = i + 1;
+    try {
+      const url = sourceUrl(value);
+      if (sources.has(url)) {
+        if (split)
+          return hint(
+            'Part ' +
+              number +
+              ' repeats a link. Send /parts with at least two different links, one per part.',
+          );
+        continue;
+      }
+      sources.add(url);
+      if (!split) items.push({ number, parts: [url] });
+    } catch (error) {
+      if (!(error instanceof Problem)) throw error;
+      if (split) return hint('Check part ' + number + '. ' + error.message);
+      items.push({ number, index: { status: error.status, error: error.message } });
+    }
+  }
+  if (Math.max(sources.size, items.length) > MAX_LINKS)
+    return hint('Send up to ' + MAX_LINKS + ' links at a time.');
+  if (split) {
+    if (sources.size < 2)
+      return hint('A split archive needs at least two links. For one archive, use /open.');
+    items.push({ number: 1, parts: [...sources] });
+  }
+  await publish(env, ctx, msg, base, items);
 }
 
 export async function webhook(req, env, ctx) {

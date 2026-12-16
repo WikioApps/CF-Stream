@@ -3,18 +3,33 @@ import { decodeName, readSpan } from '../origin.js';
 
 const badDirectory = () => new Problem(422, 'The ZIP directory is incomplete. Include every part.');
 
+// Some ZIP64 writers align the finished archive with NULs after the comment.
+// Keep the comment intact and permit only a bounded, all-zero suffix.
+const paddingLimit = 4096;
+export const zipTailLength = 22 + 65535 + paddingLimit;
 export function zipEndRecord(tail) {
+  let contentEnd = tail.length;
+  const limit = Math.max(0, tail.length - paddingLimit);
+  while (contentEnd > limit && tail[contentEnd - 1] === 0) contentEnd--;
   for (let i = tail.length - 22; i >= 0; i--) {
     if (
       tail[i] === 0x50 &&
       tail[i + 1] === 0x4b &&
       tail[i + 2] === 5 &&
-      tail[i + 3] === 6 &&
-      i + 22 + tail[i + 20] + 256 * tail[i + 21] === tail.length
-    )
-      return i;
+      tail[i + 3] === 6
+    ) {
+      const end = i + 22 + tail[i + 20] + 256 * tail[i + 21];
+      if (end >= contentEnd && end <= tail.length) return i;
+    }
   }
   return -1;
+}
+
+export class ZipEntryError extends Problem {
+  constructor(message, reason = 'incomplete') {
+    super(422, message);
+    this.reason = reason;
+  }
 }
 
 // Resolve a stored file lazily so listing an archive never reads every local header.
@@ -22,9 +37,11 @@ export async function zipDataStart(source, entry) {
   const bytes = await readSpan(source, entry.voff, entry.voff + 29);
   const header = new DataView(bytes.buffer);
   if (header.getUint32(0, true) !== 0x04034b50)
-    throw new Problem(422, 'File header not found. Check that all parts are present and in order.');
-  if (header.getUint16(6, true) & 1 || header.getUint16(8, true) !== 0)
-    throw new Problem(422, 'This file is encrypted or compressed. Choose a stored file.');
+    throw new ZipEntryError('File header not found. Check that all parts are present and in order.');
+  if (header.getUint16(6, true) & 1)
+    throw new ZipEntryError('This file is encrypted. Choose a file without a password.', 'encrypted');
+  if (header.getUint16(8, true) !== 0)
+    throw new ZipEntryError('This file is compressed. Choose a file saved in Store mode.', 'compressed');
   return entry.voff + 30 + header.getUint16(26, true) + header.getUint16(28, true);
 }
 

@@ -4,6 +4,7 @@ import test from 'node:test';
 import { crc32, deflateRawSync } from 'node:zlib';
 import { Miniflare, Response, convertV4MiniflareOptions } from 'miniflare';
 import { webhookSecret } from '../src/webhook.js';
+import { zipEndRecord } from '../src/archives/zip.js';
 import { errorPage, home, library } from '../src/web/pages.js';
 
 const origin = 'https://stream.example';
@@ -35,6 +36,26 @@ function zip(compress = false) {
   return Buffer.concat([local, name, data, directory, name, end]);
 }
 
+// A ZIP64 directory with the ten trailing NULs produced by some archive writers.
+function paddedZip64() {
+  const data = zip();
+  const end = data.subarray(-22);
+  const records = Buffer.alloc(76);
+  records.writeUInt32LE(0x06064b50);
+  records.writeBigUInt64LE(44n, 4);
+  records.writeUInt16LE(45, 12);
+  records.writeUInt16LE(45, 14);
+  records.writeBigUInt64LE(1n, 24);
+  records.writeBigUInt64LE(1n, 32);
+  records.writeBigUInt64LE(BigInt(end.readUInt32LE(12)), 40);
+  records.writeBigUInt64LE(BigInt(end.readUInt32LE(16)), 48);
+  records.writeUInt32LE(0x07064b50, 56);
+  records.writeBigUInt64LE(BigInt(data.length - 22), 64);
+  records.writeUInt32LE(1, 72);
+  end.writeUInt32LE(0xffffffff, 16);
+  return Buffer.concat([data.subarray(0, -22), records, end, Buffer.alloc(10)]);
+}
+
 const empty = Buffer.alloc(22);
 empty.writeUInt32LE(0x06054b50);
 const stored = zip();
@@ -42,6 +63,8 @@ const splitAt = stored.indexOf(clip) + 6;
 const parts = ['https://files.example/film.zip.001', 'https://files.example/film.zip.002'];
 const archives = new Map([
   [source, stored],
+  ['https://files.example/padded.zip', paddedZip64()],
+  ['https://files.example/capped.zip', stored],
   [parts[0], stored.subarray(0, splitAt)],
   [parts[1], stored.subarray(splitAt)],
   ['https://files.example/empty.zip', empty],
@@ -69,10 +92,15 @@ function start(t, bindings = {}, replies = []) {
             result: { message_id: 1, chat: { id: message.chat_id } },
           });
         }
+        const path = new URL(req.url).pathname;
+        if (path === '/preview') return new Response('<html>Sign in</html>', { headers: { 'Content-Type': 'text/html' } });
+        if (path === '/whole') return new Response(stored);
+        if (path === '/denied') return new Response(null, { status: 403 });
         const archive = archives.get(req.url);
         assert.ok(archive, 'Unexpected source URL');
         const [, start, end] = /^bytes=(\d+)-(\d+)$/.exec(req.headers.get('Range'));
-        const last = Math.min(Number(end), archive.length - 1);
+        const cap = path === '/capped.zip' ? Number(start) + 39 : Infinity;
+        const last = Math.min(Number(end), archive.length - 1, cap);
         return new Response(archive.subarray(Number(start), last + 1), {
           status: 206,
           headers: { 'Content-Range': `bytes ${start}-${last}/${archive.length}` },
@@ -92,19 +120,67 @@ function openArchive(request, ...parts) {
   });
 }
 
-test('the walkthrough and archive browser reference packaged artwork and icons', () => {
+test('the opener and archive browser reference packaged backgrounds and icons', () => {
   const markup = home(true) + library(true) + errorPage('Unavailable', '');
   const sprite = readFileSync('public/icons/ui.svg', 'utf8');
   for (const [, id] of markup.matchAll(/<use href="\/icons\/ui\.svg#([^"]+)"/g))
     assert.ok(sprite.includes(`<symbol id="${id}"`), 'Missing icon ' + id);
-  const css = readFileSync('public/assets/style.css', 'utf8');
-  for (const [, scene] of home(false).matchAll(/data-step="([^"]+)"/g)) {
-    for (const variant of ['', '-light']) {
-      const path = '/assets/' + scene + variant + '.webp';
-      assert.ok(css.includes(path));
-      assert.equal(readFileSync('public' + path).toString('ascii', 8, 12), 'WEBP');
-    }
+  const images = new Set([...home(false).matchAll(/src="(\/assets\/[^"]+\.webp)"/g)].map((m) => m[1]));
+  assert.equal(images.size, 3);
+  for (const path of images)
+    assert.equal(readFileSync('public' + path).toString('ascii', 8, 12), 'WEBP');
+});
+
+test('ZIP padding has a limit, preserves comments and rejects unrelated trailing data', () => {
+  const end = Buffer.from(empty);
+  end.writeUInt16LE(3, 20);
+  assert.equal(zipEndRecord(Buffer.concat([end, Buffer.from('ab')])), -1);
+  assert.equal(zipEndRecord(Buffer.concat([end, Buffer.from('abc'), Buffer.alloc(4096)])), 0);
+  assert.equal(zipEndRecord(Buffer.concat([empty, Buffer.alloc(4097)])), -1);
+  assert.equal(zipEndRecord(Buffer.concat([empty, Buffer.from([0, 1, 0])])), -1);
+});
+
+test('padded ZIP64 and capped host responses deliver the original file bytes', async (t) => {
+  const request = start(t);
+  for (const name of ['padded', 'capped']) {
+    const result = await openArchive(request, 'https://files.example/' + name + '.zip');
+    assert.equal(result.status, 200);
+    const query = new URL((await result.json()).url, origin).search;
+    const video = await request('/video' + query + '&file=clip.mp4');
+    assert.deepEqual(Buffer.from(await video.arrayBuffer()), clip);
   }
+});
+
+test('preview pages, host restrictions and missing range support have separate explanations', async (t) => {
+  const request = start(t);
+  for (const [name, status, reason] of [
+    ['preview', 422, /web page/],
+    ['whole', 422, /byte ranges/],
+    ['denied', 403, /denied access/],
+  ]) {
+    const response = await openArchive(request, 'https://files.example/' + name);
+    assert.equal(response.status, status);
+    assert.match((await response.json()).error, reason);
+  }
+  const split = await openArchive(request, parts[0], 'https://files.example/denied');
+  assert.match((await split.json()).error, /Link 2/);
+});
+
+test('presigned links keep their host deadline, including when reopened', async (t) => {
+  const request = start(t);
+  const now = Math.floor(Date.now() / 1000);
+  const stamp = new Date(now * 1000).toISOString().replace(/[:-]|\.\d{3}/g, '');
+  const signed = source + '&X-Amz-Date=' + stamp + '&X-Amz-Expires=900&X-Amz-Signature=test';
+  archives.set(signed, stored);
+  t.after(() => archives.delete(signed));
+  const valid = await openArchive(request, signed.replaceAll('&', '\\&'));
+  assert.equal(valid.status, 200);
+  const { url } = await valid.json();
+  assert.equal(new URL(url, origin).searchParams.get('exp'), String(now + 900));
+  assert.equal((await (await openArchive(request, origin + url)).json()).url, url);
+  const expired = await openArchive(request, signed.replace(stamp, '20200101T000000Z'));
+  assert.equal(expired.status, 410);
+  assert.match((await expired.json()).error, /expired/);
 });
 
 test('the website rejects invalid links and unusable archives before navigation', async (t) => {
@@ -209,4 +285,14 @@ test('Telegram accepts direct links and group commands once per authenticated up
   const split = messages().at(-1).reply_markup.inline_keyboard.flat();
   const download = split.find((button) => button.url?.includes('/download/'));
   assert.deepEqual(Buffer.from(await (await request(download.url)).arrayBuffer()), clip);
+  await post(7, '/help');
+  const help = messages().at(-1).reply_markup.inline_keyboard.flat();
+  for (const topic of ['links', 'playback']) assert.ok(help.some((b) => b.callback_data === topic));
+  await post(8, source + '\n' + source);
+  assert.ok(messages().at(-1).reply_markup.inline_keyboard.flat().some((b) => b.text === 'Play'));
+  await post(9, source + '\nhttps://files.example/denied');
+  const mixed = messages().at(-1);
+  assert.match(mixed.text, /Link 2.*\n.*denied access/);
+  assert.ok(mixed.reply_markup.inline_keyboard.flat().some((b) => b.url?.includes('/archive?')));
+  assert.doesNotMatch(JSON.stringify(messages()), /token=private/);
 });

@@ -3,7 +3,7 @@ import { scanRar } from './rar.js';
 import { makeReader, readPart } from '../origin.js';
 import { scan7z } from './seven-zip.js';
 import { scanTar, tarChecksumOk } from './tar.js';
-import { scanZip, zipEndRecord } from './zip.js';
+import { scanZip, zipEndRecord, zipTailLength } from './zip.js';
 
 function fileTitle(value) {
   try {
@@ -70,8 +70,7 @@ export async function orderParts(links, samples, signal) {
       if (looksZip) {
         const sample = samples.get(url);
         const { size, head } = sample;
-        // ZIP end record plus its maximum 65,535-byte comment.
-        const start = Math.max(0, size - 65557);
+        const start = Math.max(0, size - zipTailLength);
         const tail =
           size <= head.length ? head : (await readPart(url, start, size - 1, sample, signal)).bytes;
         if (zipEndRecord(tail) >= 0) return { url, rank: 2 };

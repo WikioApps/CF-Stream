@@ -1,11 +1,11 @@
 import { DurableObject } from 'cloudflare:workers';
-import { botToken, DAY, desk, LINK_HOURS, release, room } from './config.js';
+import { botToken, DAY, desk, LINK_HOURS, release, room, TICKET_VERSION } from './config.js';
 import { enc, hex, Problem } from './util.js';
 import { reconcileWebhook } from './webhook.js';
 
 const webhookInterval = 5 * 60_000;
 
-// The monitor has a stable name. Receipts and signing keys belong to a single release.
+// The webhook monitor and ticket signer use separate durable objects.
 export class BotDesk extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
@@ -87,23 +87,54 @@ async function signingKey(env) {
 }
 const payload = (p) => enc.encode(JSON.stringify(['link', p.get('v'), p.get('k'), p.get('exp')]));
 
-export async function attachArchive(env, parts) {
+// An S3-compatible URL (including R2) can expire sooner than our own link.
+function deadline(parts) {
+  const now = Math.floor(Date.now() / 1000);
+  let expires = now + LINK_HOURS * 3600;
+  for (const [i, part] of parts.entries()) {
+    const params = new URL(part).searchParams;
+    const date = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/.exec(params.get('X-Amz-Date'));
+    const ttl = params.get('X-Amz-Expires');
+    if (!date || !/^\d{1,7}$/.test(ttl) || !params.has('X-Amz-Signature')) continue;
+    const [, year, month, day, hour, minute, second] = date.map(Number);
+    const end = Date.UTC(year, month - 1, day, hour, minute, second) / 1000 + Number(ttl);
+    if (end <= now) {
+      const label = parts.length > 1 ? 'Link ' + (i + 1) : 'This download link';
+      throw new Problem(410, label + ' has expired. Get a new download link from the file host.');
+    }
+    expires = Math.min(expires, end);
+  }
+  return expires;
+}
+
+export async function resolveArchive(env, parts, origin) {
+  const local = parts.map((url) => new URL(url)).find((url) => url.origin === origin);
+  if (local) {
+    if (parts.length !== 1)
+      throw new Problem(400, 'Use the original download links for each part, or send the CF Stream link on its own.');
+    const p = local.searchParams;
+    if (!p.has('k')) throw new Problem(400, 'Paste a direct download link or a CF Stream archive link.');
+    await checkTicket(env, p);
+    const params = new URLSearchParams();
+    for (const key of ['k', 'v', 'exp', 'sig']) params.set(key, p.get(key));
+    return { stub: room(env, p.get('v'), p.get('k')), expires: Number(p.get('exp')), url: '/archive?' + params };
+  }
+  const expires = deadline(parts);
   const key = await signingKey(env);
   const id = hex(await crypto.subtle.sign('HMAC', key, enc.encode(JSON.stringify(parts))));
   const p = new URLSearchParams({
     k: id,
-    v: '3',
-    exp: String(Math.floor(Date.now() / 1000) + LINK_HOURS * 3600),
+    v: TICKET_VERSION,
+    exp: String(expires),
   });
   p.set('sig', hex(await crypto.subtle.sign('HMAC', key, payload(p))));
   const stub = room(env, p.get('v'), id);
-  const expires = Number(p.get('exp'));
   await stub.attach(parts, expires * 1000);
   return { stub, expires, url: '/archive?' + p };
 }
 export async function checkTicket(env, p) {
   if (
-    p.get('v') !== '3' ||
+    p.get('v') !== TICKET_VERSION ||
     !/^\d{1,12}$/.test(p.get('exp')) ||
     !/^[a-f0-9]{64}$/.test(p.get('k')) ||
     !/^[a-f0-9]{64}$/.test(p.get('sig'))

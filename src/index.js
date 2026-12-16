@@ -1,5 +1,5 @@
 import { ArchiveRoom } from './catalog.js';
-import { BotDesk, checkTicket, attachArchive } from './access.js';
+import { BotDesk, checkTicket, resolveArchive } from './access.js';
 import { botToken, MAX_LINKS, room, release } from './config.js';
 import { webhook } from './telegram.js';
 import { botName, monitorWebhook, webhookDesk } from './webhook.js';
@@ -43,23 +43,6 @@ function fromResult(data) {
   if (data?.error) throw new Problem(data.status || 503, data.error);
   return data;
 }
-async function archivePage(stub, offset = 0, search = '') {
-  const result = fromResult(await stub.page(offset, search));
-  // Count describes the entire archive, even when a search has no matches.
-  if (result.count) return result;
-  if (result.partial)
-    throw new Problem(
-      422,
-      'No readable files were found before the scan limit. Try a smaller archive.',
-    );
-  if (result.skipped)
-    throw new Problem(
-      422,
-      'No files can be opened. Include every part and use an unencrypted archive in Store mode or a plain TAR.',
-    );
-  throw new Problem(422, 'This archive is empty. Try another link.');
-}
-
 async function readParts(req, origin) {
   const sender = req.headers.get('Origin');
   if (sender && sender !== origin) throw new Problem(403, 'Open the archive from this site.');
@@ -121,9 +104,9 @@ async function route(req, env, ctx, url) {
     if (req.method !== 'POST')
       return new Response(null, { status: 405, headers: { Allow: 'POST' } });
     const parts = await readParts(req, url.origin);
-    const archive = await attachArchive(env, parts);
+    const archive = await resolveArchive(env, parts, url.origin);
     // Surface source errors beside the input, before navigating away.
-    await archivePage(archive.stub);
+    fromResult(await archive.stub.page(0, ''));
     return json(req, { url: archive.url });
   }
   const isPage = archivePages.has(path);
@@ -170,7 +153,7 @@ async function route(req, env, ctx, url) {
     const search = (p.get('search') || '').slice(0, 180);
     if (!Number.isSafeInteger(offset) || offset < 0 || offset > 8000)
       throw new Problem(400, 'This page number is invalid.');
-    return json(req, await archivePage(stub, offset, search));
+    return json(req, fromResult(await stub.page(offset, search)));
   }
   const name = p.get('file') || '';
   if (!name || name.length > 4096) throw new Problem(400, 'Choose a file from the archive list.');

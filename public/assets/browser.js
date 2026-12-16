@@ -11,7 +11,7 @@ const recentKey = 'cfstream:recent';
 function recent() {
   try {
     return JSON.parse(sessionStorage.getItem(recentKey) || '[]').filter(
-      ({ exp }) => exp > Date.now() / 1000,
+      ({ exp, query }) => exp > Date.now() / 1000 && new URLSearchParams(query).get('v') === document.body.dataset.version,
     );
   } catch {
     return [];
@@ -63,7 +63,7 @@ function setupForm() {
   const lines = (text) =>
     text
       .split(/\r?\n/)
-      .map((s) => s.trim())
+      .map(pastedLink)
       .filter(Boolean);
   let pending;
 
@@ -77,7 +77,8 @@ function setupForm() {
     single.hidden = split.checked;
     multiple.hidden = !split.checked;
     $('part-count').hidden = !split.checked;
-    $('part-count').textContent = lines(multiple.value).length + ' of ' + max + ' parts';
+    const count = lines(multiple.value).length;
+    $('part-count').textContent = count + (count === 1 ? ' part' : ' parts') + ' · ' + max + ' maximum';
     $('paste').hidden = !!activeField().value;
     $('erase').hidden = !$('paste').hidden;
     single.removeAttribute('aria-invalid');
@@ -89,7 +90,7 @@ function setupForm() {
     update();
   }
   function paste(text) {
-    const links = lines(text);
+    const links = [...new Set(lines(text))];
     if (links.length > 1) split.checked = true;
     activeField().value = links.join('\n');
     update();
@@ -107,7 +108,7 @@ function setupForm() {
   form.oninput = (event) => (event.target.name === 'mode' ? switchMode() : update());
   single.onpaste = (event) => {
     const text = event.clipboardData?.getData('text/plain');
-    if (text && lines(text).length > 1) {
+    if (text && (lines(text).length > 1 || pastedLink(text) !== text.trim())) {
       event.preventDefault();
       paste(text);
     }
@@ -209,102 +210,53 @@ document.addEventListener('DOMContentLoaded', () => {
   };
   if ($('open')) {
     setupForm();
-    setupStory();
+    setupHome();
   }
   if ($('filelist')) setupArchive();
 });
 
-// The text stays in document flow. Only the artwork shares a sticky stage on wide screens.
-function setupStory() {
-  const steps = [...$('story').querySelectorAll('[data-step]')];
-  const art = [...$('story').querySelectorAll('.art')];
-  const reel = $('reel');
-  const reduce = matchMedia('(prefers-reduced-motion: reduce)');
-  const header = document.querySelector('header');
-  const hint = $('explore').querySelector('span');
-  let wide;
-  let current = -1;
-  let pending = false;
-  reel.hidden = false;
-
-  function frame() {
-    pending = false;
-    wide = getComputedStyle(art[0]).position === 'sticky';
-    const pinned = getComputedStyle(header).position === 'sticky';
-    const head = pinned ? header.offsetHeight : 0;
-    const height = Math.max(1, innerHeight - head - (pinned ? reel.offsetHeight : 0));
-    const positions = steps.map((step) => {
-      const rect = (wide ? step : step.parentElement).getBoundingClientRect();
-      // A tall form can scroll through the viewport without advancing the illustration.
-      const above = Math.min(0, rect.bottom - head - height);
-      return (Math.max(0, rect.top - head) + above) / height;
+function setupHome() {
+  const images = document.querySelectorAll('.landscape img');
+  const stills = [...document.querySelectorAll('.stills button')];
+  const reduced = matchMedia('(prefers-reduced-motion: reduce)');
+  function choose(button) {
+    stills.forEach((item, index) => {
+      const selected = item === button;
+      images[index].classList.toggle('chosen', selected);
+      item.setAttribute('aria-pressed', String(selected));
     });
-    const active = positions.reduce((a, d, i) => (Math.abs(d) < Math.abs(positions[a]) ? i : a), 0);
-    const last = active === steps.length - 1;
-    if (active !== current) {
-      current = active;
-      $('number').textContent = String(current + 1).padStart(2, '0');
-      hint.textContent = last ? 'Back to top' : 'Scroll to explore';
-      $('explore').classList.toggle('back-up', last);
-    }
-    const fraction = positions.reduce(
-      (progress, d) => progress + Math.min(1, Math.max(0, 1 - d)),
-      0,
-    );
-    reel.style.setProperty('--progress', fraction / steps.length);
-    art.forEach((layer, i) => {
-      const distance = reduce.matches ? 0 : Math.min(1, Math.max(-1, positions[i]));
-      const visible = !wide || (reduce.matches ? i === active : Math.abs(distance) < 0.9);
-      layer.style.opacity = Number(visible);
-      if (!visible) return;
-      // A moving horizontal seam reveals each scene as the previous one leaves.
-      const edge = wide ? Math.max(0, (Math.abs(distance) - 0.12) / 0.76) * 100 : 0;
-      layer.style.setProperty('--start', (distance > 0 ? edge : 0) + '%');
-      layer.style.setProperty('--end', (distance < 0 ? 100 - edge : 100) + '%');
-      layer.style.setProperty('--offset', distance);
-      layer.style.setProperty('--scale', 1 - Math.abs(distance) * 0.12);
-    });
+    try {
+      localStorage.setItem('cfstream:scene', button.dataset.scene);
+    } catch {}
   }
+  for (const button of stills) button.onclick = () => choose(button);
+  try {
+    const saved = localStorage.getItem('cfstream:scene');
+    const button = stills.find((item) => item.dataset.scene === saved);
+    if (button) choose(button);
+  } catch {}
 
-  function schedule() {
-    if (pending) return;
-    pending = true;
-    requestAnimationFrame(frame);
+  function show(target, block) {
+    target.focus({ preventScroll: true });
+    target.scrollIntoView({ block, behavior: reduced.matches ? 'instant' : 'smooth' });
   }
-  function go(index) {
-    const step = steps[(index + steps.length) % steps.length];
-    const target = wide ? step : step.parentElement;
-    const offset = getComputedStyle(header).position === 'sticky' ? header.offsetHeight : 0;
-    const top = index === 0 ? 0 : window.scrollY + target.getBoundingClientRect().top - offset;
-    window.scrollTo({ top: Math.round(top), behavior: reduce.matches ? 'instant' : 'smooth' });
-  }
-  $('prev').onclick = () => go(current - 1);
-  $('next').onclick = () => go(current + 1);
-  $('explore').onclick = () => go(current === steps.length - 1 ? 0 : current + 1);
-  for (const action of document.querySelectorAll('[data-return]')) {
-    action.onclick = () => {
-      if (action.dataset.return === 'split') {
-        $('split').checked = true;
-        $('split').dispatchEvent(new Event('input', { bubbles: true }));
-      }
-      const field = $('split').checked ? $('parts') : $('source');
-      field.focus({ preventScroll: true });
-      const bottom = $('submit').getBoundingClientRect().bottom + scrollY;
-      const visible = innerHeight - reel.offsetHeight - 12;
-      window.scrollTo({
-        top: Math.max(0, bottom - visible),
-        behavior: reduce.matches ? 'instant' : 'smooth',
-      });
+  for (const button of document.querySelectorAll('[data-help]')) {
+    button.onclick = () => {
+      const first = $('guide').querySelector('details');
+      if (button.dataset.help === 'formats') first.open = true;
+      show($('guide'), 'start');
     };
   }
-
-  window.addEventListener('scroll', schedule, { passive: true });
-  window.addEventListener('resize', schedule);
-  window.addEventListener('pageshow', schedule);
-  reduce.addEventListener('change', schedule);
-  new ResizeObserver(schedule).observe($('story'));
-  frame();
+  $('return').onclick = () => show($('split').checked ? $('parts') : $('source'), 'center');
 }
+
+// Read the destination of a Markdown link. Avoid re-encoding signed query strings.
+function pastedLink(line) {
+  const text = line.trim();
+  const url = /^\[.*?\]\((https?:\/\/\S+)\)$/i.exec(text)?.[1] || text;
+  return url.replace(/\\&(?=[\w.-]+=)/g, '&');
+}
+
 
 function setupArchive() {
   const query = new URLSearchParams(location.search);
@@ -378,7 +330,7 @@ function setupArchive() {
     r.querySelector('small').textContent = file.name.slice(0, -name.length);
     r.querySelector('.size').textContent = byteSize(file.size);
     const play = r.querySelector('button');
-    if (type === 'file-video') {
+    if (type === 'file-video' && file.size) {
       play.setAttribute('aria-label', 'Play ' + file.name);
       play.onclick = () => select(file.name);
     } else play.remove();
@@ -446,8 +398,12 @@ function setupArchive() {
               ? 'No files can be opened from this archive. Use an unencrypted archive in Store mode.'
               : 'This archive has no available files.',
         );
-      if (data.skipped && files.length)
-        messages.push(data.skipped + ' compressed, encrypted or incomplete files were left out.');
+      if (data.skipped && files.length) {
+        const reasons = Object.entries(data.omitted || {}).filter(([, count]) => count)
+          .map(([reason, count]) => count + ' ' + reason);
+        const skipped = data.skipped + (data.skipped === 1 ? ' file skipped' : ' files skipped');
+        messages.push(reasons.length ? skipped + ' (' + reasons.join(', ') + ').' : skipped + '.');
+      }
       if (data.partial)
         messages.push('This list is partial. The archive reached the scanning limit.');
       notice(messages.join(' '));
@@ -510,7 +466,45 @@ function setupArchive() {
       });
     return engineLoad;
   }
-  async function select(name, compat = false, at) {
+  // Browsers report the same media error for expired URLs and unsupported codecs.
+  // Recheck one byte before suggesting a decoder or trying another player.
+  async function diagnose(version, code, fallback) {
+    if (version !== loadId) return;
+    const status = $('playerstatus');
+    status.textContent = 'Checking the video link…';
+    const retry = (message) => {
+      if (version !== loadId) return;
+      status.textContent = message;
+      $('resume').hidden = false;
+    };
+    try {
+      const res = await fetch(fileUrl('/video', active), {
+        headers: { Range: 'bytes=0-0', Accept: 'text/plain' },
+        signal: AbortSignal.timeout(12000),
+      });
+      if (!res.ok) {
+        const reason = res.headers.get('Content-Type')?.startsWith('text/plain')
+          ? await res.text()
+          : '';
+        if (version !== loadId) return;
+        const message = reason || 'The video link could not be read. Try opening the archive again.';
+        if (res.status >= 500 || [409, 429].includes(res.status)) retry(message);
+        else status.textContent = message;
+        return;
+      }
+      await res.body?.cancel();
+    } catch {
+      retry('The connection to the video stopped. Check your network and try again.');
+      return;
+    }
+    if (version !== loadId) return;
+    if (code === 2) return retry('The link works again. Retry playback to continue.');
+    if (fallback) return select(active, true, media?.currentTime || position());
+    status.textContent = extended
+      ? 'The link works, but this video could not be decoded. Try an external player or download the file.'
+      : 'The link works. Try the compatibility player for this video format.';
+  }
+  async function select(name, compat = false, at, fallback = !compat) {
     const version = ++loadId,
       changed = active !== name;
     if (active && !media?.ended && media?.currentTime > 0) save(media.currentTime);
@@ -530,6 +524,7 @@ function setupArchive() {
     $('external').href = openExternal(name);
     $('engine').textContent = extended ? 'Use standard player' : 'Compatibility player';
     $('options').hidden = extended;
+    $('resume').hidden = true;
     $('playerstatus').textContent = extended ? 'Loading the compatibility player…' : '';
     $('watch').scrollIntoView({ block: 'start', behavior: 'instant' });
     $('close').focus({ preventScroll: true });
@@ -544,16 +539,13 @@ function setupArchive() {
       }
       if (loadId !== version) return;
       media = document.createElement('movi-player');
-      for (const a of ['controls', 'autoplay', 'subtitlepicker']) media.setAttribute(a, '');
+      for (const a of ['controls', 'autoplay', 'playsinline', 'subtitlepicker']) media.setAttribute(a, '');
       media.setAttribute('wasmurl', '/player/0.4.1/movi.wasm');
       media.setAttribute('title', leaf(name));
       if (resume > 4) media.setAttribute('startat', String(Math.floor(resume)));
       media.setAttribute('src', new URL(fileUrl('/video', name), location.origin).href);
       $('playerstatus').textContent = 'Use the player settings for audio tracks and subtitles.';
-      media.addEventListener('errordisplay', () => {
-        $('playerstatus').textContent =
-          'This format could not be played here. Try the external player or download the file.';
-      });
+      media.addEventListener('errordisplay', () => diagnose(version, null, false), { once: true });
     } else {
       media = document.createElement('video');
       media.controls = true;
@@ -572,11 +564,10 @@ function setupArchive() {
         },
         { once: true },
       );
-      media.addEventListener('error', () => {
-        if (version === loadId)
-          $('playerstatus').textContent =
-            'Playback stopped. Check the source link, or try the compatibility player for other audio and video formats.';
-      });
+      media.addEventListener('error', (event) => {
+        const code = event.target.error?.code;
+        if (code !== 1) diagnose(version, code, fallback);
+      }, { once: true });
       let tap;
       media.addEventListener('pointerup', (e) => {
         if (e.pointerType !== 'touch') return;
@@ -595,6 +586,19 @@ function setupArchive() {
       });
     }
     const current = media;
+    current.addEventListener('playing', () => {
+      if (version !== loadId) return;
+      $('resume').hidden = true;
+      $('playerstatus').textContent = current.muted
+        ? 'Unmute the player to hear the audio.'
+        : !extended && /\.mkv$/i.test(name)
+          ? 'No sound? Try the compatibility player for other audio formats.'
+          : '';
+    });
+    current.addEventListener('volumechange', () => {
+      if (version === loadId && !current.muted && $('playerstatus').textContent.startsWith('Unmute'))
+        $('playerstatus').textContent = '';
+    });
     current.addEventListener('timeupdate', () => {
       if (media === current && Date.now() - lastSave > 4500 && current.currentTime > 0) {
         save(current.currentTime);
@@ -605,16 +609,20 @@ function setupArchive() {
       if (media !== current) return;
       save(0);
       const ix = files.findIndex((f) => f.name === active);
-      const following = ix >= 0 && files.slice(ix + 1).find((f) => playable(f.name));
+      const following = ix >= 0 && files.slice(ix + 1).find((f) => f.size && playable(f.name));
       if (following) {
         active = '';
-        select(following.name);
+        select(following.name, extended);
       }
     });
     $('screen').append(current);
-    if (!compat) current.play().catch(() => {});
+    if (!compat) current.play().catch((error) => {
+      if (version === loadId && error.name === 'NotAllowedError')
+        $('playerstatus').textContent = 'Press Play to start the video.';
+    });
   }
-  $('engine').onclick = () => select(active, !extended, media?.currentTime || position());
+  $('resume').onclick = () => select(active, extended, media?.currentTime || position());
+  $('engine').onclick = () => select(active, !extended, media?.currentTime || position(), false);
   $('close').onclick = () => {
     ++loadId;
     if (!media?.ended && media?.currentTime) save(media.currentTime);

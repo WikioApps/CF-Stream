@@ -44,20 +44,26 @@ export class Problem extends Error {
 export function sourceUrl(input) {
   let url;
   try {
+    // Remove Markdown escaping on pasted query separators. Signed URLs must keep
+    // their original key order, case, percent escapes and literal plus signs.
+    const query = input.indexOf('?');
+    if (query >= 0 && input.includes('\\&'))
+      input = input.slice(0, query) + input.slice(query).replace(/\\&(?=[\w.-]+=)/g, '&');
     url = new URL(input);
   } catch {
-    throw new Problem(400, 'Enter a complete download URL starting with https://.');
+    throw new Problem(400, 'Paste the full download link, including https:// or http://.');
   }
-  const host = url.hostname.toLowerCase().replace(/\.$/, '');
+  const host = url.hostname.toLowerCase().replace(/\.+$/, '');
+  if (url.username || url.password)
+    throw new Problem(400, 'Use a public download link without a username or password.');
+  if (url.href.length > 8192)
+    throw new Problem(400, 'This link is too long. Ask the host for a shorter download link.');
   if (
     !['http:', 'https:'].includes(url.protocol) ||
-    url.username ||
-    url.password ||
     !host.includes('.') ||
     host.includes(':') ||
     /^[\d.]+$/.test(host) ||
-    /\.(local|localhost|internal)$/.test(host) ||
-    url.href.length > 8192
+    /\.(local|localhost|internal)$/.test(host)
   )
     throw new Problem(400, 'Use a direct download link on a public file host.');
   url.hash = '';

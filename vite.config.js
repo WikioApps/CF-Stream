@@ -4,7 +4,7 @@ import { defineConfig } from 'vite';
 // Ship one local sprite containing only the Phosphor glyphs used by the interface.
 const icons = 'node_modules/@phosphor-icons/core';
 const glyphs = [
-  'arrow-down',
+  'plus',
   'arrow-up',
   'clock-counter-clockwise',
   'question',
