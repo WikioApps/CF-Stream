@@ -3,7 +3,7 @@ function theme(dark) {
   document.getElementById('theme')?.setAttribute('aria-pressed', String(dark));
 }
 try {
-  theme(localStorage.getItem('theme') === 'dark');
+  theme(localStorage.getItem('theme') !== 'light');
 } catch {}
 
 const $ = (id) => document.getElementById(id);
@@ -95,10 +95,14 @@ function setupForm() {
     update();
     activeField().focus();
   }
+  function explain(message) {
+    feedback.textContent = message;
+    feedback.scrollIntoView({ block: 'nearest' });
+  }
   function invalid(message) {
     activeField().setAttribute('aria-invalid', 'true');
-    feedback.textContent = message;
     activeField().focus();
+    explain(message);
   }
   form.oninput = (event) => (event.target.name === 'mode' ? switchMode() : update());
   single.onpaste = (event) => {
@@ -115,9 +119,9 @@ function setupForm() {
       const text = await navigator.clipboard.readText();
       if (target !== activeField() || target.value) return;
       if (text.trim()) paste(text);
-      else feedback.textContent = 'Your clipboard is empty.';
+      else explain('Your clipboard is empty.');
     } catch {
-      feedback.textContent = 'Clipboard access is unavailable. Paste directly into the field.';
+      explain('Clipboard access is unavailable. Paste directly into the field.');
     }
   };
   $('erase').onclick = () => {
@@ -159,15 +163,14 @@ function setupForm() {
       if (controller.signal.aborted) return;
       if (!response.ok) {
         update();
-        feedback.textContent =
-          result.error || 'Could not read the archive. Check the link and try again.';
+        explain(result.error || 'Could not read the archive. Check the link and try again.');
         return;
       }
       location.assign(result.url);
     } catch {
       if (controller.signal.aborted) return;
       update();
-      feedback.textContent = 'Could not reach CF Stream. Check your connection and try again.';
+      explain('Could not reach CF Stream. Check your connection and try again.');
     }
   };
   update();
@@ -204,9 +207,104 @@ document.addEventListener('DOMContentLoaded', () => {
     } catch {}
     showHistory();
   };
-  if ($('open')) setupForm();
+  if ($('open')) {
+    setupForm();
+    setupStory();
+  }
   if ($('filelist')) setupArchive();
 });
+
+// The text stays in document flow. Only the artwork shares a sticky stage on wide screens.
+function setupStory() {
+  const steps = [...$('story').querySelectorAll('[data-step]')];
+  const art = [...$('story').querySelectorAll('.art')];
+  const reel = $('reel');
+  const reduce = matchMedia('(prefers-reduced-motion: reduce)');
+  const header = document.querySelector('header');
+  const hint = $('explore').querySelector('span');
+  let wide;
+  let current = -1;
+  let pending = false;
+  reel.hidden = false;
+
+  function frame() {
+    pending = false;
+    wide = getComputedStyle(art[0]).position === 'sticky';
+    const pinned = getComputedStyle(header).position === 'sticky';
+    const head = pinned ? header.offsetHeight : 0;
+    const height = Math.max(1, innerHeight - head - (pinned ? reel.offsetHeight : 0));
+    const positions = steps.map((step) => {
+      const rect = (wide ? step : step.parentElement).getBoundingClientRect();
+      // A tall form can scroll through the viewport without advancing the illustration.
+      const above = Math.min(0, rect.bottom - head - height);
+      return (Math.max(0, rect.top - head) + above) / height;
+    });
+    const active = positions.reduce((a, d, i) => (Math.abs(d) < Math.abs(positions[a]) ? i : a), 0);
+    const last = active === steps.length - 1;
+    if (active !== current) {
+      current = active;
+      $('number').textContent = String(current + 1).padStart(2, '0');
+      hint.textContent = last ? 'Back to top' : 'Scroll to explore';
+      $('explore').classList.toggle('back-up', last);
+    }
+    const fraction = positions.reduce(
+      (progress, d) => progress + Math.min(1, Math.max(0, 1 - d)),
+      0,
+    );
+    reel.style.setProperty('--progress', fraction / steps.length);
+    art.forEach((layer, i) => {
+      const distance = reduce.matches ? 0 : Math.min(1, Math.max(-1, positions[i]));
+      const visible = !wide || (reduce.matches ? i === active : Math.abs(distance) < 0.9);
+      layer.style.opacity = Number(visible);
+      if (!visible) return;
+      // A moving horizontal seam reveals each scene as the previous one leaves.
+      const edge = wide ? Math.max(0, (Math.abs(distance) - 0.12) / 0.76) * 100 : 0;
+      layer.style.setProperty('--start', (distance > 0 ? edge : 0) + '%');
+      layer.style.setProperty('--end', (distance < 0 ? 100 - edge : 100) + '%');
+      layer.style.setProperty('--offset', distance);
+      layer.style.setProperty('--scale', 1 - Math.abs(distance) * 0.12);
+    });
+  }
+
+  function schedule() {
+    if (pending) return;
+    pending = true;
+    requestAnimationFrame(frame);
+  }
+  function go(index) {
+    const step = steps[(index + steps.length) % steps.length];
+    const target = wide ? step : step.parentElement;
+    const offset = getComputedStyle(header).position === 'sticky' ? header.offsetHeight : 0;
+    const top = index === 0 ? 0 : window.scrollY + target.getBoundingClientRect().top - offset;
+    window.scrollTo({ top: Math.round(top), behavior: reduce.matches ? 'instant' : 'smooth' });
+  }
+  $('prev').onclick = () => go(current - 1);
+  $('next').onclick = () => go(current + 1);
+  $('explore').onclick = () => go(current === steps.length - 1 ? 0 : current + 1);
+  for (const action of document.querySelectorAll('[data-return]')) {
+    action.onclick = () => {
+      if (action.dataset.return === 'split') {
+        $('split').checked = true;
+        $('split').dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      const field = $('split').checked ? $('parts') : $('source');
+      field.focus({ preventScroll: true });
+      const bottom = $('submit').getBoundingClientRect().bottom + scrollY;
+      const visible = innerHeight - reel.offsetHeight - 12;
+      window.scrollTo({
+        top: Math.max(0, bottom - visible),
+        behavior: reduce.matches ? 'instant' : 'smooth',
+      });
+    };
+  }
+
+  window.addEventListener('scroll', schedule, { passive: true });
+  window.addEventListener('resize', schedule);
+  window.addEventListener('pageshow', schedule);
+  reduce.addEventListener('change', schedule);
+  new ResizeObserver(schedule).observe($('story'));
+  frame();
+}
 
 function setupArchive() {
   const query = new URLSearchParams(location.search);
@@ -266,7 +364,7 @@ function setupArchive() {
     if (/\.(png|jpe?g|gif|webp|heic|avif)$/i.test(name)) return 'file-image';
     if (/\.(mp3|wav|aac|ogg|m4a|flac)$/i.test(name)) return 'file-audio';
     if (/\.(md|txt|csv|log|pdf)$/i.test(name)) return 'file-text';
-    if (/\.(zip|tar|rar|7z)$/i.test(name)) return 'file-zip';
+    if (/\.(zip|tar|rar|7z)$/i.test(name)) return 'file-archive';
     return 'file';
   }
   function row(file) {

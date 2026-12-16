@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { crc32, deflateRawSync } from 'node:zlib';
 import { Miniflare, Response, convertV4MiniflareOptions } from 'miniflare';
 import { webhookSecret } from '../src/webhook.js';
+import { errorPage, home, library } from '../src/web/pages.js';
 
 const origin = 'https://stream.example';
 const source = 'https://files.example/film.zip?token=private';
@@ -89,6 +91,21 @@ function openArchive(request, ...parts) {
     body: JSON.stringify({ parts }),
   });
 }
+
+test('the walkthrough and archive browser reference packaged artwork and icons', () => {
+  const markup = home(true) + library(true) + errorPage('Unavailable', '');
+  const sprite = readFileSync('public/icons/ui.svg', 'utf8');
+  for (const [, id] of markup.matchAll(/<use href="\/icons\/ui\.svg#([^"]+)"/g))
+    assert.ok(sprite.includes(`<symbol id="${id}"`), 'Missing icon ' + id);
+  const css = readFileSync('public/assets/style.css', 'utf8');
+  for (const [, scene] of home(false).matchAll(/data-step="([^"]+)"/g)) {
+    for (const variant of ['', '-light']) {
+      const path = '/assets/' + scene + variant + '.webp';
+      assert.ok(css.includes(path));
+      assert.equal(readFileSync('public' + path).toString('ascii', 8, 12), 'WEBP');
+    }
+  }
+});
 
 test('the website rejects invalid links and unusable archives before navigation', async (t) => {
   const request = start(t);

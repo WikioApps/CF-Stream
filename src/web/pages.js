@@ -44,23 +44,23 @@ const dialogs = [
 
 function layout(title, content, bot, landing = false) {
   return `<!doctype html>
-<html lang="en">
+<html lang="en" class="dark">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="no-referrer">
   <meta name="description" content="Stream video or download individual files from a ZIP, RAR, 7z or TAR link.">
   <title>${html(title)} · CF Stream</title>
-  <link rel="icon" href="/icons/mark.svg">
+  <link rel="icon" href="/assets/stream.svg" type="image/svg+xml">
   <link rel="preload" as="font" href="/fonts/dm-sans.woff2" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/assets/style.css">
   <script src="/assets/browser.js"></script>
 </head>
-<body class="${landing ? 'landing' : 'workspace'}">
+<body id="top" class="${landing ? 'landing' : 'workspace'}">
   <a class="skip" href="#main">Skip to content</a>
-  <header class="shell">
-    <nav class="bar">
-      <a class="brand" href="/">${icon('mountains-fill')}CF Stream</a>
+  <header>
+    <nav class="shell bar" aria-label="Main">
+      <a class="brand" href="/"><img src="/assets/stream.svg" alt="" width="42" height="39">CF Stream</a>
       <div class="nav">
         <button data-dialog="recent" aria-label="Recent archives" title="Recent archives">${icon('clock-counter-clockwise')}<span>Recent</span></button>
         <button data-dialog="guide" aria-label="Help" title="Help">${icon('question')}<span>Help</span></button>
@@ -79,13 +79,17 @@ function layout(title, content, bot, landing = false) {
 </html>`;
 }
 
+function scene(image, content) {
+  return `<section class="scene">
+    <div class="art" aria-hidden="true"><div class="object ${image}"></div></div>
+    <div class="copy" data-step="${image}">${content}</div>
+  </section>`;
+}
+
 export function home(bot) {
-  return layout(
-    'Open an archive',
-    `
-  <main id="main" class="opener">
-    <h1>Open an archive</h1>
-    <p>Stream videos or download individual files without saving the whole archive.</p>
+  const opener = `
+    <h1>Stream from<br>archives<span>.</span></h1>
+    <p>Play videos or save individual files without downloading the entire archive.</p>
     <form id="open" data-max="${MAX_LINKS}" autocomplete="off" novalidate>
       <div class="mode" role="group" aria-label="Archive type">
         <label><input type="radio" name="mode" value="single" checked>${icon('link-simple')} Single link</label>
@@ -93,11 +97,11 @@ export function home(bot) {
       </div>
       <div class="entry">
         <div class="field">
-          <input id="source" type="url" placeholder="Paste a direct archive link" aria-label="Direct archive link"
+          <input id="source" type="url" placeholder="Paste a direct link" aria-label="Direct archive link"
             inputmode="url" autocapitalize="none" spellcheck="false" aria-describedby="feedback">
           <textarea id="parts" rows="3" placeholder="Paste one link per line, in order" aria-label="Archive part links"
             autocapitalize="none" spellcheck="false" aria-describedby="part-count feedback" hidden></textarea>
-          <button id="paste" type="button" title="Paste from clipboard" aria-label="Paste from clipboard">${icon('clipboard')}<span>Paste</span></button>
+          <button id="paste" type="button" title="Paste from clipboard" aria-label="Paste from clipboard">${icon('clipboard')}</button>
           <button id="erase" type="button" class="square" aria-label="Clear links" hidden>${icon('x')}</button>
         </div>
         <div class="bar" id="part-count" hidden></div>
@@ -107,11 +111,47 @@ export function home(bot) {
       </div>
       <div id="feedback" role="alert"></div>
       <button class="formats" data-dialog="guide" type="button" aria-label="Supported formats and link requirements">
-        ZIP, RAR, 7z and TAR ${icon('info')}
+        Supports ZIP, RAR, 7z and TAR ${icon('info')}
       </button>
     </form>
-    <noscript>Enable JavaScript to open an archive.</noscript>
-  </main>`,
+    <noscript>Enable JavaScript to open an archive.</noscript>`;
+  const browse = `
+    <h2>Find the file<br>you need<span>.</span></h2>
+    <p>Search by name or folder, then download just that file. For a split archive, paste all the links in order, one per line.</p>
+    <div class="choices">
+      <button class="primary" data-return="split">Open a split archive ${icon('stack')}</button>
+      <button data-dialog="guide">Link requirements ${icon('info')}</button>
+    </div>`;
+
+  const watch = `
+    <h2>Play in your<br>browser<span>.</span></h2>
+    <p>Choose a video, adjust the speed or add subtitles. Your browser remembers where you paused so you can pick up where you left off.</p>
+    <div class="choices">
+      <button class="primary" data-return="open">Open an archive ${icon('arrow-up')}</button>
+      <button data-dialog="recent">${icon('clock-counter-clockwise')} Recent archives</button>
+    </div>`;
+
+  return layout(
+    'Stream from archives',
+    `<main id="main">
+      <div id="story" class="shell">
+        ${scene('open', opener)}
+        ${scene('browse', browse)}
+        ${scene('watch', watch)}
+      </div>
+      <nav id="reel" aria-label="Archive walkthrough" hidden>
+        <div class="shell bar">
+          <button id="explore">${icon('arrow-down')}<span>Scroll to explore</span></button>
+          <div class="pages">
+            <span class="position" aria-live="polite">
+              <span id="number">01</span><span class="progress" aria-hidden="true"></span><span class="sr"> of </span>03
+            </span>
+            <button id="prev" aria-label="Previous step">${icon('arrow-left')}</button>
+            <button id="next" aria-label="Next step">${icon('arrow-right')}</button>
+          </div>
+        </div>
+      </nav>
+    </main>`,
     bot,
     true,
   );
@@ -167,7 +207,7 @@ export function library(bot) {
     <section class="files" aria-labelledby="title">
       <div class="filehead bar">
         <div class="fileinfo">
-          <div class="box">${icon('file-zip')}</div>
+          <div class="box">${icon('folder-open')}</div>
           <div>
             <h1 id="title" dir="auto">Reading archive…</h1>
             <div id="summary" role="status"></div>

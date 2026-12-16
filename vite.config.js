@@ -4,7 +4,8 @@ import { defineConfig } from 'vite';
 // Ship one local sprite containing only the Phosphor glyphs used by the interface.
 const icons = 'node_modules/@phosphor-icons/core';
 const glyphs = [
-  'mountains-fill',
+  'arrow-down',
+  'arrow-up',
   'clock-counter-clockwise',
   'question',
   'moon',
@@ -22,7 +23,8 @@ const glyphs = [
   'download-simple',
   'arrow-left',
   'copy',
-  'file-zip',
+  'folder-open',
+  'file-archive',
   'magnifying-glass',
   'file-video',
   'file-text',
@@ -40,8 +42,6 @@ copyFileSync(icons + '/LICENSE', 'public/icons/LICENSE');
 const symbols = glyphs.map((id) => {
   const style = id.endsWith('-fill') ? 'fill' : 'regular';
   const svg = readFileSync(`${icons}/assets/${style}/${id}.svg`, 'utf8');
-  if (id === 'mountains-fill')
-    writeFileSync('public/icons/mark.svg', svg.replace('currentColor', '#2659e8'));
   return svg
     .replace(/<svg [^>]*>/, `<symbol id="${id}" viewBox="0 0 256 256">`)
     .replace('</svg>', '</symbol>');
