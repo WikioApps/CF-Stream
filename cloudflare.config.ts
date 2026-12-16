@@ -1,4 +1,4 @@
-import { bindings, defineConfig, exports, triggers } from 'cf/config';
+import { bindings, defineConfig, exports } from 'cf/config';
 
 const name = 'cf-stream';
 const productionOrigin = 'https://cf-stream.richapis.workers.dev';
@@ -11,7 +11,6 @@ export default defineConfig(({ isPreview, mode }) => {
       entrypoint: './src/index.js',
       compatibilityDate: '2026-12-14',
       compatibilityFlags: ['global_fetch_strictly_public'],
-      triggers: production ? [triggers.scheduled({ schedule: '*/5 * * * *' })] : [],
       exports: {
         ArchiveRoom: exports.durableObject({ storage: 'sqlite' }),
         BotDesk: exports.durableObject({ storage: 'sqlite' }),

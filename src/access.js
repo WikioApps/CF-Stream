@@ -3,6 +3,8 @@ import { botToken, owners, CACHE_DAYS, DAY, LINK_HOURS, MAX_LINKS, release } fro
 import { enc, hex, Problem } from './util.js';
 import { reconcileWebhook } from './webhook.js';
 
+const webhookInterval = 5 * 60_000;
+
 export class BotDesk extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
@@ -25,12 +27,17 @@ export class BotDesk extends DurableObject {
   set(name, value) {
     this.sql.exec('INSERT OR REPLACE INTO setting VALUES(?,?)', name, value);
   }
-  syncWebhook() {
-    return reconcileWebhook(this.env, this);
+  async startWebhookMonitor() {
+    if (!this.value('webhook-monitor')) this.set('webhook-monitor', '1');
+    if ((await this.ctx.storage.getAlarm()) === null)
+      await this.ctx.storage.setAlarm(Date.now() + webhookInterval);
+    this.ctx.waitUntil(reconcileWebhook(this.env, this));
   }
-  webhookStatus() {
+  async webhookStatus() {
     const state = JSON.parse(this.value('webhook') || '{}');
-    return state.version === release(this.env) ? state.status : 'pending';
+    const status = !botToken(this.env) ? 'waiting_for_token'
+      : state.version === release(this.env) ? state.status : 'pending';
+    return { status, monitoring: (await this.ctx.storage.getAlarm()) !== null };
   }
   profile(id) {
     return (
@@ -166,6 +173,11 @@ export class BotDesk extends DurableObject {
     return true;
   }
   async alarm() {
+    if (this.value('webhook-monitor')) {
+      await this.ctx.storage.setAlarm(Date.now() + webhookInterval);
+      await reconcileWebhook(this.env, this);
+      return;
+    }
     if (Date.now() - Number(this.value('active') || 0) > (CACHE_DAYS + 1) * DAY) {
       this.reset(this.value('generation'));
       this.sql.exec('DELETE FROM receipt');

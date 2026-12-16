@@ -6,6 +6,7 @@
     "dev": "cf dev",
     "build": "cf build",
     "deploy": "cf deploy",
+    "deploy:production": "cf deploy --prebuilt && node scripts/activate.mjs",
     "webhook": "node --env-file-if-exists=.dev.vars scripts/webhook.mjs"
   },
   "engines": {

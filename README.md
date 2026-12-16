@@ -27,9 +27,9 @@ Use Node.js 24.22 or newer in the 24.x series and a Cloudflare account. The proj
 
 ### Deploy the website
 
-1. Connect this repository to your Worker in Cloudflare. Set the build command to `npm run build` and the production deploy command to `npx cf deploy --prebuilt`. Turn on the Worker's public address under **Settings → Domains & Routes**.
+1. Connect this repository to your Worker in Cloudflare. Set the build command to `npm run build` and the production deploy command to `npm run deploy:production`. This uploads the build and starts the Telegram monitor on the live site. Turn on the Worker's public address under **Settings → Domains & Routes**.
 2. The homepage, sample video and sample downloads work immediately, including on a fresh installation with no Telegram settings. For a fork, set `name` and `productionOrigin` in `cloudflare.config.ts` to your own Worker name and public HTTPS address before connecting a bot. This repository already points to `https://cf-stream.richapis.workers.dev`.
-3. For a local deployment, run `npm ci`, `npx cf auth login` and `npm run deploy`. Use `npm run dev` for a local preview.
+3. To deploy from your computer, run `npm ci`, `npx cf auth login`, `npm run build` and `npm run deploy:production`. Use `npm run dev` for a local preview.
 
 ### Connect Telegram when you are ready
 
@@ -42,9 +42,9 @@ Open the Worker's **Settings → Variables and Secrets**. Add `TELEGRAM_TOKEN` a
 | `SECRET` | Optional. Keep your existing secret if you have one. Otherwise the Worker derives the webhook secret from the bot token and uses a separate key for archive links. |
 | `DUMP_CHAT_ID` | Optional group or channel for one activity summary per request. |
 
-On each live release, a five-minute Cloudflare Cron Trigger checks the production address and registers `/telegram`. Opening **Telegram bot** on the live website also starts the check. New cron schedules can take up to 15 minutes to reach Cloudflare's network. Pending Telegram messages are preserved. Once registered, the Worker checks the webhook again the next day. Preview builds skip registration.
+The deploy command starts a Durable Object alarm. If you deploy directly with `npx cf deploy --prebuilt`, opening the live homepage once also starts it. The alarm survives deployments and wakes up every five minutes, even with the website closed. Once it finds a token for the live release, it registers `/telegram` and keeps pending Telegram messages. After registration it checks with Telegram once a day. Preview builds skip registration. This uses no account Cron Trigger slot.
 
-Open `/telegram` in your browser to see the status. `waiting_for_token` means the website is ready for a bot token. `registered` means Telegram confirmed the webhook for this release. `retrying` means the Worker will try again automatically.
+Open `/telegram` in your browser to check setup. `monitoring: true` means the alarm is armed. `waiting_for_token` means you can add your bot token whenever you are ready. `registered` means Telegram confirmed the webhook for this release. `retrying` means the Worker will try again automatically.
 
 If this token already delivers messages to another address, the Worker leaves that bot connection alone. To move it intentionally, run `npm run webhook -- https://your-worker.workers.dev` on a machine with `TELEGRAM_TOKEN` and the same optional `SECRET` as the Worker. For normal deployments the Worker registers the webhook itself.
 
@@ -73,7 +73,7 @@ Daily limits reset at midnight UTC. A group link checks the user who requested i
 ## Where to edit
 
 - `src/web/` contains the landing page, archive browser, player controls and the sample film.
-- `src/telegram.js`, `src/bot-api.js` and `src/admin.js` handle bot messages, Telegram calls and owner commands.
+- `src/telegram.js`, `src/bot-api.js` and `src/admin.js` handle bot messages, Telegram calls and owner commands. `src/webhook.js` registers the live webhook.
 - `src/archives/` reads archive formats. `src/origin.js` and `src/media.js` handle HTTP ranges and downloads.
 - `src/catalog.js` stores file indexes. `src/access.js` manages permissions, signed links and duplicate Telegram updates.
 - `src/config.js` contains the link lifetime, cache period and request limits.

@@ -42,9 +42,9 @@ export async function registerWebhook(env, url) {
 
 export const webhookDesk = (env) => env.DESK.getByName('telegram-webhook');
 
-export async function syncWebhook(env) {
-  if (!botToken(env) || !env.WEBHOOK_ORIGIN || release(env) === 'local') return;
-  return webhookDesk(env).syncWebhook();
+export async function monitorWebhook(env) {
+  if (!env.WEBHOOK_ORIGIN || release(env) === 'local') return;
+  return webhookDesk(env).startWebhookMonitor();
 }
 
 export async function reconcileWebhook(env, store) {
@@ -59,7 +59,7 @@ export async function reconcileWebhook(env, store) {
   const registered = previous.key === key && previous.status === 'registered';
   const save = (next, status) =>
     store.set('webhook', JSON.stringify({ key, version, status, next }));
-  // Reserve the attempt before network I/O so a cron tick and a visitor share one registration.
+  // Reserve the attempt before network I/O so a visitor and an alarm share one registration.
   save(now + minute, 'checking');
   try {
     const endpoint = await fetch(url, {

@@ -3,7 +3,7 @@ import { BotDesk, checkTicket } from './access.js';
 import { botToken, desk, room, release } from './config.js';
 import { webhook } from './telegram.js';
 import { botName } from './bot-api.js';
-import { syncWebhook, webhookDesk } from './webhook.js';
+import { monitorWebhook, webhookDesk } from './webhook.js';
 import { serve, playlist } from './media.js';
 import { Problem, publicIssue } from './util.js';
 import { home, library, errorPage, mark } from './web/pages.js';
@@ -36,6 +36,15 @@ const json = (req, data, status = 200) =>
     headers: { ...privateHeaders, 'Content-Type': 'application/json; charset=utf-8' },
   });
 const plans = new Map();
+let nextMonitorCheck = 0;
+function checkMonitorOnVisit(env, ctx, origin) {
+  if (origin !== env.WEBHOOK_ORIGIN || Date.now() < nextMonitorCheck) return;
+  nextMonitorCheck = Date.now() + 60_000;
+  ctx.waitUntil(monitorWebhook(env).catch(() => {
+    nextMonitorCheck = 0;
+    console.warn('webhook_monitor_unavailable');
+  }));
+}
 function fromResult(data) {
   if (data?.error) throw new Problem(data.status || 503, data.error);
   return data;
@@ -43,6 +52,14 @@ function fromResult(data) {
 async function route(req, env, ctx, url) {
   const path = url.pathname,
     p = url.searchParams;
+  if (path === '/telegram/activate') {
+    if (url.origin !== env.WEBHOOK_ORIGIN || release(env) === 'local')
+      return new Response(null, { status: 404, headers: privateHeaders });
+    if (req.method !== 'POST')
+      return new Response(null, { status: 405, headers: { Allow: 'POST' } });
+    await monitorWebhook(env);
+    return json(req, { monitoring: true });
+  }
   if (path === '/telegram') {
     if (!env.WEBHOOK_ORIGIN || url.origin !== env.WEBHOOK_ORIGIN)
       return new Response(null, { status: 404, headers: privateHeaders });
@@ -50,10 +67,7 @@ async function route(req, env, ctx, url) {
       return new Response(null, {
         status: 204, headers: { ...privateHeaders, 'CF-Stream-Version': release(env) },
       });
-    if (req.method === 'GET') {
-      const status = botToken(env) ? await webhookDesk(env).webhookStatus() : 'waiting_for_token';
-      return json(req, { status });
-    }
+    if (req.method === 'GET') return json(req, await webhookDesk(env).webhookStatus());
     if (req.method === 'POST') return webhook(req, env, ctx);
     return new Response(null, { status: 405, headers: { Allow: 'GET, HEAD, POST' } });
   }
@@ -62,14 +76,15 @@ async function route(req, env, ctx, url) {
       status: 405,
       headers: { Allow: 'GET, HEAD' },
     });
-  if (path === '/' && !p.has('sig') && !p.has('p') && !p.has('k'))
+  if (path === '/' && !p.has('sig') && !p.has('p') && !p.has('k')) {
+    checkMonitorOnVisit(env, ctx, url.origin);
     return page(req, home(Boolean(botToken(env))));
+  }
   if (path === '/connect') {
+    checkMonitorOnVisit(env, ctx, url.origin);
     if (!botToken(env))
       return page(req, errorPage('Explore the sample archive',
         'You can play the sample video and download its files while Telegram is being set up.', true));
-    if (url.origin === env.WEBHOOK_ORIGIN)
-      ctx.waitUntil(syncWebhook(env).catch(() => console.warn('webhook_sync_unavailable')));
     let username;
     try {
       username = await botName(env);
@@ -147,9 +162,6 @@ async function route(req, env, ctx, url) {
   }
 }
 export default {
-  async scheduled(_event, env) {
-    await syncWebhook(env);
-  },
   async fetch(req, env, ctx) {
     const url = new URL(req.url);
     try {
