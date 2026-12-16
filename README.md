@@ -11,7 +11,7 @@ npm ci
 npm run dev
 ```
 
-Open the address printed in the terminal. The homepage includes a sample ZIP with a short video, a text file and subtitles. Run `npm test` to build the production Worker and exercise it in Miniflare with local SQLite storage and simulated file and Telegram services.
+Open the address printed in the terminal. Choose **Single link** or **Split archive**. Pasting several lines switches to split mode. Run `npm test` to build the production Worker and exercise it in Miniflare with local SQLite storage and simulated file and Telegram services.
 
 ## Deploy to Cloudflare
 
@@ -23,7 +23,7 @@ Access is public. Anyone can submit a link and anyone with a signed link can rea
 
 ## Connect Telegram later
 
-Add `TELEGRAM_TOKEN` as a Worker **secret** under **Settings → Variables and Secrets**, then save and deploy. Only the token is required. Existing installations can also use `BOT_TOKEN`. Keep `SECRET` if you previously set a custom webhook secret. The bot works in private chats and groups without approvals.
+Add `TELEGRAM_TOKEN` as a Worker **secret** under **Settings → Variables and Secrets**, then save and deploy. Only the token is required. Existing installations can also use `BOT_TOKEN`. An optional custom webhook secret must be saved as a secret, never as a plain-text variable. The bot works in private chats and groups without approvals.
 
 The production deploy starts the webhook monitor. Visiting the live homepage also starts it. It checks for a token every five minutes and registers the webhook and command menus on the production origin. Local development and preview builds skip registration. Visit `/telegram` on the production site to check status.
 
@@ -35,7 +35,7 @@ The production deploy starts the webhook monitor. Visiting the live homepage als
 | --- | --- |
 | Private chat | Paste a link. Send up to ten links together for separate archives. |
 | Group | Reply to a message with `/open` or send `/open URL`. |
-| Split archive | Send `/parts URL1 URL2` with all parts in order. |
+| Split archive | Tap `/parts` and reply with all the links in order, one per line. |
 | Instructions | Use `/start` or `/help`. |
 
 ## Archive and player limits
@@ -50,5 +50,5 @@ Signed links last 12 hours at most. A new Worker release invalidates previous li
 
 - `src/index.js` routes web and Telegram requests. `src/access.js` signs links and deduplicates updates.
 - `src/telegram.js` handles chat interactions. `src/webhook.js` handles the Telegram API and registration.
-- `src/web/` contains the page templates and sample archive. `public/assets/` contains browser code, styles and artwork.
+- `src/web/` contains the page templates. `public/assets/` contains browser code, styles and artwork.
 - `src/archives/` reads file formats. `src/catalog.js` caches indexes. `src/origin.js` and `src/media.js` handle range requests and transfers.

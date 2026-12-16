@@ -1,6 +1,55 @@
 import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { cloudflare } from '@cloudflare/vite-plugin';
 import { defineConfig } from 'vite';
+// Ship one local sprite containing only the Phosphor glyphs used by the interface.
+const icons = 'node_modules/@phosphor-icons/core';
+const glyphs = [
+  'mountains-fill',
+  'clock-counter-clockwise',
+  'question',
+  'moon',
+  'sun',
+  'telegram-logo-fill',
+  'x',
+  'link-simple',
+  'stack',
+  'clipboard',
+  'arrow-right',
+  'info',
+  'clock',
+  'lock-simple',
+  'arrow-square-out',
+  'download-simple',
+  'arrow-left',
+  'copy',
+  'file-zip',
+  'magnifying-glass',
+  'file-video',
+  'file-text',
+  'subtitles',
+  'file',
+  'file-audio',
+  'file-image',
+  'play-fill',
+  'warning-circle',
+  'spinner-gap',
+  'trash',
+];
+mkdirSync('public/icons', { recursive: true });
+copyFileSync(icons + '/LICENSE', 'public/icons/LICENSE');
+const symbols = glyphs.map((id) => {
+  const style = id.endsWith('-fill') ? 'fill' : 'regular';
+  const svg = readFileSync(`${icons}/assets/${style}/${id}.svg`, 'utf8');
+  if (id === 'mountains-fill')
+    writeFileSync('public/icons/mark.svg', svg.replace('currentColor', '#2659e8'));
+  return svg
+    .replace(/<svg [^>]*>/, `<symbol id="${id}" viewBox="0 0 256 256">`)
+    .replace('</svg>', '</symbol>');
+});
+writeFileSync(
+  'public/icons/ui.svg',
+  `<svg xmlns="http://www.w3.org/2000/svg">${symbols.join('')}</svg>`,
+);
 
 const font = 'node_modules/@fontsource-variable/dm-sans';
 mkdirSync('public/fonts', { recursive: true });
@@ -22,6 +71,5 @@ writeFileSync(
 );
 
 export default defineConfig({
-  assetsInclude: ['**/*.zip'],
   plugins: [cloudflare({ inspectorPort: 0 })],
 });

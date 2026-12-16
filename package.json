@@ -15,6 +15,7 @@
   },
   "devDependencies": {
     "@cloudflare/vite-plugin": "2.0.3",
+    "@phosphor-icons/core": "2.1.1",
     "cf": "1.1.0",
     "miniflare": "5.20261208.1",
     "vite": "8.4.3"

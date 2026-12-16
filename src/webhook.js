@@ -46,9 +46,9 @@ export async function botName(env) {
 // Private chats accept links directly. Groups need a command to address the bot.
 async function setMenus(env) {
   const start = { command: 'start', description: 'Open CF Stream' };
-  const open = { command: 'open', description: 'Open a link or reply to one' };
-  const parts = { command: 'parts', description: 'Join the parts of a split archive' };
-  const help = { command: 'help', description: 'See examples and supported formats' };
+  const open = { command: 'open', description: 'Open archive links' };
+  const parts = { command: 'parts', description: 'Open a split archive' };
+  const help = { command: 'help', description: 'Supported links and formats' };
   await telegram(env, 'setMyCommands', { commands: [open, parts, help] });
   await telegram(env, 'setMyCommands', {
     scope: { type: 'all_private_chats' },

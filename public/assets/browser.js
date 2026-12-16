@@ -34,85 +34,144 @@ function showHistory() {
   $('history').replaceChildren();
   $('clear').hidden = !entries.length;
   if (!entries.length)
-    $('history').textContent =
-      'Archives you open in this tab will appear here until their links expire.';
+    $('history').textContent = 'No recent archives in this tab. Links stay here until they expire.';
   for (const entry of entries) {
     const a = document.createElement('a');
     a.href = '/archive?' + entry.query;
-    a.textContent = entry.title;
+    const label = document.createElement('bdi');
+    label.textContent = entry.title;
+    const expiry = document.createElement('small');
+    expiry.textContent =
+      'Expires ' +
+      new Date(entry.exp * 1000).toLocaleTimeString(undefined, {
+        hour: 'numeric',
+        minute: '2-digit',
+      });
+    a.append(label, expiry);
     $('history').append(a);
   }
 }
 function setupForm() {
   const form = $('open');
-  const source = form.querySelector('input');
-  const parts = $('parts');
-  const feedback = $('feedback');
   const max = Number(form.dataset.max);
+  const single = $('source');
+  const multiple = $('parts');
+  const split = $('split');
+  const submit = $('submit');
+  const feedback = $('feedback');
+  const activeField = () => (split.checked ? multiple : single);
+  const lines = (text) =>
+    text
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
   let pending;
-  const reset = () => {
+
+  function update() {
     pending?.abort();
+    pending = null;
     feedback.textContent = '';
-    $('submit').disabled = false;
-    $('submit').querySelector('span').textContent = 'Open';
-    const fields = parts.querySelectorAll('input');
-    $('add').disabled = fields.length >= max;
-    fields.forEach((field, i) => {
-      field.placeholder = fields.length === 1 ? 'Paste archive link' : 'Part ' + (i + 1) + ' link';
-      field.setAttribute('aria-label', field.placeholder);
-    });
-  };
-  form.oninput = reset;
-  $('paste').onclick = async () => {
-    reset();
-    source.focus();
-    try {
-      source.value = (await navigator.clipboard.readText()).trim();
-      if (!source.value) feedback.textContent = 'Your clipboard is empty.';
-    } catch {
-      feedback.textContent = 'Paste the link directly into the field.';
+    form.removeAttribute('aria-busy');
+    submit.disabled = false;
+    submit.querySelector('span').textContent = 'Open archive';
+    single.hidden = split.checked;
+    multiple.hidden = !split.checked;
+    $('part-count').hidden = !split.checked;
+    $('part-count').textContent = lines(multiple.value).length + ' of ' + max + ' parts';
+    $('paste').hidden = !!activeField().value;
+    $('erase').hidden = !$('paste').hidden;
+    single.removeAttribute('aria-invalid');
+    multiple.removeAttribute('aria-invalid');
+  }
+  function switchMode() {
+    if (split.checked && !multiple.value) multiple.value = single.value;
+    if (!split.checked && !single.value) single.value = lines(multiple.value)[0] || '';
+    update();
+  }
+  function paste(text) {
+    const links = lines(text);
+    if (links.length > 1) split.checked = true;
+    activeField().value = links.join('\n');
+    update();
+    activeField().focus();
+  }
+  function invalid(message) {
+    activeField().setAttribute('aria-invalid', 'true');
+    feedback.textContent = message;
+    activeField().focus();
+  }
+  form.oninput = (event) => (event.target.name === 'mode' ? switchMode() : update());
+  single.onpaste = (event) => {
+    const text = event.clipboardData?.getData('text/plain');
+    if (text && lines(text).length > 1) {
+      event.preventDefault();
+      paste(text);
     }
   };
-  $('add').onclick = () => {
-    const row = $('part').content.firstElementChild.cloneNode(true);
-    row.querySelector('button').onclick = () => {
-      row.remove();
-      reset();
-      $('add').focus();
-    };
-    parts.append(row);
-    reset();
-    row.querySelector('input').focus();
+  $('paste').onclick = async () => {
+    const target = activeField();
+    target.focus();
+    try {
+      const text = await navigator.clipboard.readText();
+      if (target !== activeField() || target.value) return;
+      if (text.trim()) paste(text);
+      else feedback.textContent = 'Your clipboard is empty.';
+    } catch {
+      feedback.textContent = 'Clipboard access is unavailable. Paste directly into the field.';
+    }
+  };
+  $('erase').onclick = () => {
+    activeField().value = '';
+    update();
+    activeField().focus();
   };
   form.onsubmit = async (event) => {
     event.preventDefault();
-    const links = Array.from(parts.querySelectorAll('input'), (field) => field.value.trim());
-    feedback.textContent = '';
+    if (pending) return;
+    const parts = lines(activeField().value);
+    if (!parts.length) return invalid('Paste a direct archive link first.');
+    if (split.checked && parts.length < 2)
+      return invalid('Enter at least two links, one per line.');
+    if (parts.length > max) return invalid('Use up to ' + max + ' parts for one archive.');
+    if (new Set(parts).size !== parts.length)
+      return invalid('Remove duplicate links. Each part needs its own URL.');
+    for (const [i, part] of parts.entries()) {
+      if (!/^https?:\/\/\S+$/i.test(part) || (URL.canParse && !URL.canParse(part)))
+        return invalid(
+          (split.checked ? 'Part ' + (i + 1) + ' needs' : 'Enter') +
+            ' a full link starting with https:// or http://.',
+        );
+    }
     const controller = new AbortController();
     pending = controller;
-    $('submit').disabled = true;
-    $('submit').querySelector('span').textContent = 'Opening…';
+    feedback.textContent = '';
+    form.setAttribute('aria-busy', 'true');
+    submit.disabled = true;
+    submit.querySelector('span').textContent = 'Opening…';
     try {
-      const res = await fetch('/open', {
+      const response = await fetch('/open', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ parts: links }),
+        body: JSON.stringify({ parts }),
         signal: controller.signal,
       });
-      const result = await res.json();
-      if (!res.ok) {
-        reset();
-        feedback.textContent = result.error;
+      const result = await response.json();
+      if (controller.signal.aborted) return;
+      if (!response.ok) {
+        update();
+        feedback.textContent =
+          result.error || 'Could not read the archive. Check the link and try again.';
         return;
       }
       location.assign(result.url);
     } catch {
       if (controller.signal.aborted) return;
-      reset();
+      update();
       feedback.textContent = 'Could not reach CF Stream. Check your connection and try again.';
     }
   };
-  window.addEventListener('pageshow', reset);
+  update();
+  window.addEventListener('pageshow', update);
 }
 
 document.addEventListener('DOMContentLoaded', () => {
@@ -150,16 +209,14 @@ document.addEventListener('DOMContentLoaded', () => {
 });
 
 function setupArchive() {
-  const main = $('main'),
-    demo = main.dataset.demo === 'true',
-    params = new URLSearchParams($('open') ? '' : location.search);
-  const requested = params.get('file');
-  for (const key of ['file', 'offset', 'search']) params.delete(key);
-  const base = demo ? '/demo' : '';
+  const query = new URLSearchParams(location.search);
+  const params = new URLSearchParams();
+  for (const key of ['k', 'v', 'exp', 'sig']) params.set(key, query.get(key));
+  const requested = query.get('file');
   const fileUrl = (path, name) => {
     const p = new URLSearchParams(params);
     p.set('file', name);
-    return base + path + '?' + p;
+    return path + '?' + p;
   };
   const leaf = (name) => name.split(/[\\/]/).pop() || name;
   const download = (name) => fileUrl('/download/' + encodeURIComponent(leaf(name)), name);
@@ -173,12 +230,6 @@ function setupArchive() {
     }
     return (i ? n.toFixed(1) : n) + ' ' + units[i];
   };
-  function element(tag, cls, text) {
-    const el = document.createElement(tag);
-    if (cls) el.className = cls;
-    if (text !== undefined) el.textContent = text;
-    return el;
-  }
   let files = [],
     next = null,
     active = '',
@@ -192,7 +243,7 @@ function setupArchive() {
     lastSave = 0,
     engineLoad,
     searchTimer;
-  const loc = () => 'cfstream:' + (params.get('k') || 'demo') + ':' + active;
+  const loc = () => 'cfstream:' + params.get('k') + ':' + active;
   const position = () => {
     try {
       return Number(localStorage.getItem(loc())) || 0;
@@ -209,20 +260,27 @@ function setupArchive() {
     $('notice').textContent = text;
     $('notice').hidden = !text;
   }
+  function fileIcon(name) {
+    if (playable(name)) return 'file-video';
+    if (/\.(vtt|srt|ass|ssa)$/i.test(name)) return 'subtitles';
+    if (/\.(png|jpe?g|gif|webp|heic|avif)$/i.test(name)) return 'file-image';
+    if (/\.(mp3|wav|aac|ogg|m4a|flac)$/i.test(name)) return 'file-audio';
+    if (/\.(md|txt|csv|log|pdf)$/i.test(name)) return 'file-text';
+    if (/\.(zip|tar|rar|7z)$/i.test(name)) return 'file-zip';
+    return 'file';
+  }
   function row(file) {
     const r = $('row').content.firstElementChild.cloneNode(true);
-    const type = playable(file.name)
-      ? 'video'
-      : /\.(vtt|srt|ass|ssa)$/i.test(file.name)
-        ? 'subtitles'
-        : 'file';
+    const type = fileIcon(file.name);
     const thumbnail = r.querySelector('.fileicon');
-    thumbnail.classList.add(type);
-    if (demo && type === 'video') thumbnail.classList.add('poster');
-    r.querySelector('.fname').textContent = file.name;
+    thumbnail.dataset.type = type;
+    thumbnail.querySelector('use').setAttribute('href', '/icons/ui.svg#' + type);
+    const name = leaf(file.name);
+    r.querySelector('bdi').textContent = name;
+    r.querySelector('small').textContent = file.name.slice(0, -name.length);
     r.querySelector('.size').textContent = byteSize(file.size);
     const play = r.querySelector('button');
-    if (type === 'video') {
+    if (type === 'file-video') {
       play.setAttribute('aria-label', 'Play ' + file.name);
       play.onclick = () => select(file.name);
     } else play.remove();
@@ -250,7 +308,7 @@ function setupArchive() {
       $('filelist').replaceChildren();
     }
     try {
-      const res = await fetch(base + '/list?' + p, { signal: ac.signal });
+      const res = await fetch('/list?' + p, { signal: ac.signal });
       if (!res.ok) {
         const e = await res.json().catch(() => ({}));
         throw new Error(e.error || 'The file list could not be loaded.');
@@ -258,21 +316,21 @@ function setupArchive() {
       const data = await res.json();
       if (ac.signal.aborted) return;
       $('title').textContent = data.title;
-      if (!$('open')) document.title = data.title + ' · CF Stream';
-      if (firstLoad && !demo) remember(data.title, params);
+      document.title = data.title + ' · CF Stream';
+      if (firstLoad) remember(data.title, params);
+      const expires = new Date(params.get('exp') * 1000).toLocaleString(undefined, {
+        month: 'short',
+        day: 'numeric',
+        hour: 'numeric',
+        minute: '2-digit',
+      });
       $('summary').textContent =
         data.count +
-        ' ' +
-        (data.count === 1 ? 'file' : 'files') +
+        (data.count === 1 ? ' file' : ' files') +
         ' · ' +
         byteSize(data.total) +
-        (demo
-          ? ''
-          : ' · Expires ' +
-            new Date(params.get('exp') * 1000).toLocaleString(undefined, {
-              dateStyle: 'short',
-              timeStyle: 'short',
-            }));
+        ' · Expires ' +
+        expires;
       const group = document.createDocumentFragment();
       for (const file of data.files) {
         files.push(file);
@@ -300,7 +358,7 @@ function setupArchive() {
       firstLoad = false;
     } catch (e) {
       if (ac.signal.aborted) return;
-      $('summary').textContent = 'File list unavailable';
+      if (firstLoad) $('title').textContent = 'File list unavailable';
       notice(e.message);
       $('retry').hidden = false;
     } finally {
@@ -399,7 +457,7 @@ function setupArchive() {
           'This format could not be played here. Try the external player or download the file.';
       });
     } else {
-      media = element('video');
+      media = document.createElement('video');
       media.controls = true;
       media.playsInline = true;
       media.preload = 'metadata';
@@ -411,7 +469,7 @@ function setupArchive() {
           if (version !== loadId) return;
           if (resume > 4 && resume < media.duration - 3) media.currentTime = resume;
           media.playbackRate = Number($('speed').value);
-          media.play().catch(() => {});
+
           applySubtitles();
         },
         { once: true },
@@ -456,6 +514,7 @@ function setupArchive() {
       }
     });
     $('screen').append(current);
+    if (!compat) current.play().catch(() => {});
   }
   $('engine').onclick = () => select(active, !extended, media?.currentTime || position());
   $('close').onclick = () => {
@@ -464,6 +523,7 @@ function setupArchive() {
     teardown();
     active = '';
     $('watch').hidden = true;
+    if (requested) history.replaceState(null, '', '/archive?' + params);
     $('find').focus();
   };
   $('fit').onchange = () => {
@@ -504,7 +564,7 @@ function setupArchive() {
     searchTimer = setTimeout(() => load(), 160);
   };
   $('more').onclick = () => load(true);
-  $('retry').onclick = () => load();
+  $('retry').onclick = () => load(Boolean(files.length && next));
   function applySubtitles() {
     if (!media || extended || !media.addTextTrack) return;
     if (!track && !cues.length) return;

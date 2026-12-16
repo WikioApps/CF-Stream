@@ -1,12 +1,50 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import { crc32, deflateRawSync } from 'node:zlib';
 import { Miniflare, Response, convertV4MiniflareOptions } from 'miniflare';
 import { webhookSecret } from '../src/webhook.js';
 
 const origin = 'https://stream.example';
 const source = 'https://files.example/film.zip?token=private';
-const archive = readFileSync('src/web/field-notes.zip');
+const clip = Buffer.from('0123456789abcdef');
+
+// A one-entry ZIP with a real directory and checksum. Only the range host sees the source URL.
+function zip(compress = false) {
+  const name = Buffer.from('clip.mp4');
+  const data = compress ? deflateRawSync(clip) : clip;
+  const local = Buffer.alloc(30);
+  local.writeUInt32LE(0x04034b50);
+  local.writeUInt16LE(20, 4);
+  local.writeUInt16LE(compress ? 8 : 0, 8);
+  local.writeUInt32LE(crc32(clip), 14);
+  local.writeUInt32LE(data.length, 18);
+  local.writeUInt32LE(clip.length, 22);
+  local.writeUInt16LE(name.length, 26);
+
+  const directory = Buffer.alloc(46);
+  directory.writeUInt32LE(0x02014b50);
+  local.copy(directory, 6, 4);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50);
+  end.writeUInt16LE(1, 8);
+  end.writeUInt16LE(1, 10);
+  end.writeUInt32LE(directory.length + name.length, 12);
+  end.writeUInt32LE(local.length + name.length + data.length, 16);
+  return Buffer.concat([local, name, data, directory, name, end]);
+}
+
+const empty = Buffer.alloc(22);
+empty.writeUInt32LE(0x06054b50);
+const stored = zip();
+const splitAt = stored.indexOf(clip) + 6;
+const parts = ['https://files.example/film.zip.001', 'https://files.example/film.zip.002'];
+const archives = new Map([
+  [source, stored],
+  [parts[0], stored.subarray(0, splitAt)],
+  [parts[1], stored.subarray(splitAt)],
+  ['https://files.example/empty.zip', empty],
+  ['https://files.example/compressed.zip', zip(true)],
+]);
 
 function start(t, bindings = {}, replies = []) {
   const worker = new Miniflare(
@@ -23,13 +61,14 @@ function start(t, bindings = {}, replies = []) {
       async outboundService(req) {
         if (req.url.startsWith('https://api.telegram.org/')) {
           const message = await req.json();
-          replies.push(message);
+          replies.push({ method: new URL(req.url).pathname.split('/').pop(), ...message });
           return Response.json({
             ok: true,
             result: { message_id: 1, chat: { id: message.chat_id } },
           });
         }
-        assert.equal(req.url, source);
+        const archive = archives.get(req.url);
+        assert.ok(archive, 'Unexpected source URL');
         const [, start, end] = /^bytes=(\d+)-(\d+)$/.exec(req.headers.get('Range'));
         const last = Math.min(Number(end), archive.length - 1);
         return new Response(archive.subarray(Number(start), last + 1), {
@@ -43,36 +82,76 @@ function start(t, bindings = {}, replies = []) {
   return (path, options) => worker.dispatchFetch(new URL(path, origin), options);
 }
 
-test('public website opens a remote archive without secrets', async (t) => {
+function openArchive(request, ...parts) {
+  return request('/open', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ parts }),
+  });
+}
+
+test('the website rejects invalid links and unusable archives before navigation', async (t) => {
   const request = start(t);
-  const open = (parts) =>
-    request('/open', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ parts }),
-    });
-  assert.doesNotMatch(await (await request('/')).text(), /href="\/connect"/);
-  assert.equal((await (await request('/demo/list')).json()).count, 3);
-  assert.equal((await open(['http://localhost/test.zip'])).status, 400);
-  assert.equal((await open([source, source])).status, 400);
-  const result = await open([source]);
+  assert.equal((await openArchive(request, 'http://localhost/test.zip')).status, 400);
+  assert.equal((await openArchive(request, source, source)).status, 400);
+  for (const [name, reason] of [
+    ['empty', /empty/i],
+    ['compressed', /store/i],
+  ]) {
+    const response = await openArchive(request, 'https://files.example/' + name + '.zip');
+    assert.equal(response.status, 422);
+    assert.match((await response.json()).error, reason);
+  }
+});
+
+test('a fresh installation opens, searches and streams archives without secrets', async (t) => {
+  const request = start(t);
+  const home = await request('/');
+  assert.equal(home.status, 200);
+  assert.doesNotMatch(await home.text(), /href="\/connect"/);
+  const result = await openArchive(request, source);
   assert.equal(result.status, 200);
   const { url } = await result.json();
   assert.doesNotMatch(url, /private|files\.example/);
   const query = new URL(url, origin).search;
   const list = await (await request('/list' + query + '&search=mp4')).json();
-  assert.equal(list.files.length, 1);
-  const media = '/video' + query + '&file=' + encodeURIComponent(list.files[0].name);
-  const clip = await request(media, { headers: { Range: 'bytes=4-7' } });
-  assert.equal(clip.status, 206);
-  assert.equal(await clip.text(), 'ftyp');
+  assert.deepEqual(list.files, [{ name: 'clip.mp4', size: clip.length }]);
+  const unmatched = await request('/list' + query + '&search=absent');
+  assert.equal(unmatched.status, 200);
+  assert.deepEqual((await unmatched.json()).files, []);
+
+  const params = query + '&file=clip.mp4';
+  const media = '/video' + params;
+  const seek = await request(media, { headers: { Range: 'bytes=4-7' } });
+  assert.equal(seek.status, 206);
+  assert.equal(await seek.text(), '4567');
   assert.equal((await request(media, { headers: { Range: 'bytes=999999-' } })).status, 416);
+  const download = await request('/download/clip.mp4' + params);
+  assert.match(download.headers.get('Content-Disposition'), /attachment/);
+  assert.deepEqual(Buffer.from(await download.arrayBuffer()), clip);
+  const playlist = await request('/playlist/clip.m3u' + params);
+  assert.equal((await playlist.text()).trim().split('\n').pop(), origin + media);
+
   const altered = url.replace(/sig=./, (match) => (match === 'sig=0' ? 'sig=1' : 'sig=0'));
   assert.equal((await request(altered)).status, 403);
   assert.equal((await request(url.replace(/exp=\d+/, 'exp=1'))).status, 410);
 });
 
-test('Telegram authenticates updates and accepts public private-chat and group requests', async (t) => {
+test('a range can cross the boundary between split archive parts', async (t) => {
+  const request = start(t);
+  const response = await openArchive(request, ...parts.toReversed());
+  assert.equal(response.status, 200);
+  const { url } = await response.json();
+  const query = new URL(url, origin).search;
+  const video = await request('/video' + query + '&file=clip.mp4', {
+    headers: { Range: 'bytes=4-7' },
+  });
+  assert.equal(video.status, 206);
+  assert.equal(video.headers.get('Content-Range'), 'bytes 4-7/16');
+  assert.equal(await video.text(), '4567');
+});
+
+test('Telegram accepts direct links and group commands once per authenticated update', async (t) => {
   const replies = [];
   const env = { TELEGRAM_TOKEN: 'test-only', WEBHOOK_ORIGIN: origin };
   const request = start(t, env, replies);
@@ -91,11 +170,26 @@ test('Telegram authenticates updates and accepts public private-chat and group r
   await post(1, source);
   await post(2, source, 'group');
   await post(3, '/open ' + source, 'group');
-  const cards = replies.filter((r) => !r.message_id);
+  const messages = () => replies.filter((r) => r.method === 'sendMessage');
+  const cards = messages();
   assert.equal(cards.length, 2);
   assert.equal(cards[0].parse_mode, 'MarkdownV2');
   assert.equal(cards[1].reply_parameters.message_id, 3);
-  const link = cards[0].reply_markup.inline_keyboard[0][0];
-  assert.equal(link.style, 'primary');
+  const link = cards[0].reply_markup.inline_keyboard
+    .flat()
+    .find((b) => b.url && b.style === 'primary');
+  assert.equal(new URL(link.url).pathname, '/archive');
   assert.equal((await request(link.url)).status, 200);
+  assert.doesNotMatch(JSON.stringify(cards), /token=private/);
+
+  await post(4, '/start');
+  const menu = messages().at(-1).reply_markup.inline_keyboard.flat();
+  assert.ok(menu.some((button) => button.url === origin + '/'));
+  assert.ok(menu.some((button) => button.callback_data === 'help'));
+  await post(5, '/parts');
+  assert.equal(messages().at(-1).reply_markup.force_reply, true);
+  await post(6, '/parts ' + parts.join(' '));
+  const split = messages().at(-1).reply_markup.inline_keyboard.flat();
+  const download = split.find((button) => button.url?.includes('/download/'));
+  assert.deepEqual(Buffer.from(await (await request(download.url)).arrayBuffer()), clip);
 });

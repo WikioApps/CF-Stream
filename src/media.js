@@ -45,11 +45,6 @@ export async function serve(req, name, asset, download, ctx) {
   if (range) headers.set('Content-Range', 'bytes ' + start + '-' + end + '/' + size);
   headers.set('Content-Length', String(length));
   if (req.method === 'HEAD' || !length) return new Response(null, { status, headers });
-  if (asset.bytes)
-    return new Response(asset.bytes.slice(entry.data + start, entry.data + end + 1), {
-      status,
-      headers,
-    });
   const segs = entrySegments(asset.parts, asset.sizes, entry, start, end);
   if (!segs.length || segs.reduce((sum, [, a, b]) => sum + b - a + 1, 0) !== length)
     throw new Problem(422, 'Part of this file is missing. Send all parts of the archive.');
@@ -61,7 +56,7 @@ export async function serve(req, name, asset, download, ctx) {
 }
 export function playlist(req, url, name) {
   const media = new URL(url);
-  media.pathname = (url.pathname.startsWith('/demo/') ? '/demo' : '') + '/video';
+  media.pathname = '/video';
   const title = leaf(name);
   return new Response(
     req.method === 'HEAD' ? null : '#EXTM3U\n#EXTINF:-1,' + title + '\n' + media.href + '\n',
