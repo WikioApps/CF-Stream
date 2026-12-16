@@ -25,6 +25,7 @@ export default defineConfig(({ isPreview, mode }) => {
         enabled: true,
         headSamplingRate: 0.05,
         redactQueryString: true,
+        logs: { enabled: true, headSamplingRate: 0.05, invocationLogs: true, persist: true },
         traces: { enabled: true, headSamplingRate: 0, persist: false },
       },
     },
