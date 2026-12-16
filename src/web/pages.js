@@ -27,7 +27,7 @@ const dialogs = [
     `
     <p>Anyone with a CF Stream link can open the archive for up to ${LINK_HOURS} hours. If the file host removes the file or its link expires, access ends sooner.</p>
     <p>The server keeps source links and the file list for up to a day. It reads small sections to check the archive, then fetches files as you request them.</p>
-    <p>Recent archives stay in this tab. Clear them under Recent. Your browser remembers your background, theme and playback position.</p>`,
+    <p>Recent archives stay in this tab. Clear them under Recent. Your browser remembers your theme and playback position.</p>`,
   ),
 ].join('');
 
@@ -39,11 +39,6 @@ const help = [
   ['Who can open a shared link?', `Anyone who has it can browse the whole archive for up to ${LINK_HOURS} hours. A time limit set by the file host can shorten that window. Once it expires, submit a fresh download link.`],
 ].map(([question, answer]) => `<details><summary>${question}${icon('plus')}</summary><p>${answer}</p></details>`).join('');
 
-const privacy = `<div class="privacy">
-  <span>${icon('clock')} Links last up to ${LINK_HOURS} hours</span>
-  <button data-dialog="privacy">${icon('lock-simple')} Privacy</button>
-</div>`;
-
 function layout(title, content, bot, landing = false) {
   return `<!doctype html>
 <html lang="en" class="dark">
@@ -53,7 +48,6 @@ function layout(title, content, bot, landing = false) {
   <meta name="referrer" content="no-referrer">
   <meta name="description" content="Stream video or download individual files from a ZIP, RAR, 7z or TAR link.">
   <title>${html(title)} · CF Stream</title>
-  ${landing ? '<link rel="preload" as="image" href="/assets/fjord.webp">' : ''}
   <link rel="icon" href="/assets/stream.svg" type="image/svg+xml">
   <link rel="preload" as="font" href="/fonts/dm-sans.woff2" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/assets/style.css">
@@ -63,78 +57,72 @@ function layout(title, content, bot, landing = false) {
   <a class="skip" href="#main">Skip to content</a>
   <header>
     <nav class="shell bar" aria-label="Main">
-      <a class="brand" href="/"><img src="/assets/stream.svg" alt="" width="42" height="39">CF Stream</a>
+      <a class="brand" href="/">${icon('stream')}CF Stream</a>
       <div class="nav">
         <button data-dialog="recent" aria-label="Recent archives" title="Recent archives">${icon('clock-counter-clockwise')}<span>Recent</span></button>
-        <button ${landing ? 'data-help="guide"' : 'data-dialog="guide"'} aria-label="Help" title="Help">${icon('question')}<span>Help</span></button>
+        <button data-dialog="guide" aria-label="Help" title="Help">${icon('question')}<span>Help</span></button>
         <button id="theme" class="square" aria-label="Dark mode" title="Change theme">${icon('moon')}${icon('sun')}</button>
         ${bot ? `<a class="telegram" href="/connect" aria-label="Open Telegram bot" title="Open Telegram bot">${icon('telegram-logo-fill')}<span>Telegram</span></a>` : ''}
       </div>
     </nav>
   </header>
   ${content}
-  ${landing ? '' : `<footer class="shell">${privacy}</footer>${dialog('guide', 'Help', help)}`}
+  <footer class="shell bar">
+    <span>${icon('clock')} Links last up to ${LINK_HOURS} hours</span>
+    <button data-dialog="privacy">${icon('lock-simple')} Privacy</button>
+  </footer>
+  ${dialog('guide', 'Help', help)}
   ${dialogs}
 </body>
 </html>`;
 }
 
-const scenes = [
-  ['fjord', 'Mountain lake'],
-  ['dunes', 'Desert sunset'],
-  ['rain', 'Rain at night'],
-];
-
 export function home(bot) {
   return layout(
-    'Open an archive',
-    `<main id="main">
-      <section id="opener">
-        <div class="landscape" aria-hidden="true">
-          ${scenes.map(([name], i) => `<img src="/assets/${name}.webp" alt="" fetchpriority="${i ? 'low' : 'high'}" class="${i ? '' : 'chosen'}">`).join('')}
+    'Stream from archives',
+    `<main id="main" class="shell opener">
+      <div class="intro">
+        <h1>Stream from<br>archives<span>.</span></h1>
+        <p>Play videos or save individual files without downloading the whole archive.</p>
+        <ul class="formats" aria-label="Supported archive formats">
+          ${['ZIP', 'RAR', '7z', 'TAR'].map((format) => `<li>${format}</li>`).join('')}
+        </ul>
+      </div>
+      <form id="open" data-max="${MAX_LINKS}" autocomplete="off" novalidate>
+        <div class="mode" role="group" aria-label="Archive type">
+          <label>
+            <input type="radio" name="mode" value="single" checked>
+            ${icon('link-simple')} Single link
+          </label>
+          <label>
+            <input type="radio" name="mode" value="split" id="split">
+            ${icon('stack')} Split archive
+          </label>
         </div>
-        <div class="shell opener-inner">
-          <div class="prompt">
-            <h1>Open an archive</h1>
-            <p>Stream a video or download individual files without saving the whole archive.</p>
-            <form id="open" data-max="${MAX_LINKS}" autocomplete="off" novalidate>
-              <div class="mode" role="group" aria-label="Archive type">
-                <label><input type="radio" name="mode" value="single" checked>${icon('link-simple')} Single link</label>
-                <label><input type="radio" name="mode" value="split" id="split">${icon('stack')} Split archive</label>
-              </div>
-              <div class="entry">
-                <div class="field">
-                  <input id="source" type="url" placeholder="Paste a direct download link" aria-label="Direct archive link"
-                    inputmode="url" autocapitalize="none" spellcheck="false" aria-describedby="feedback">
-                  <textarea id="parts" rows="3" placeholder="Paste one link per line, in order" aria-label="Archive part links"
-                    autocapitalize="none" spellcheck="false" aria-describedby="part-count feedback" hidden></textarea>
-                  <button id="paste" type="button" title="Paste from clipboard" aria-label="Paste from clipboard">${icon('clipboard')}</button>
-                  <button id="erase" type="button" class="square" aria-label="Clear links" hidden>${icon('x')}</button>
-                </div>
-                <div class="bar" id="part-count" hidden></div>
-                <button id="submit" class="primary" type="submit">
-                  <span>Open archive</span>${icon('arrow-right')}${icon('spinner-gap')}
-                </button>
-              </div>
-              <div id="feedback" role="alert"></div>
-              <button class="formats" data-help="formats" type="button" aria-label="Supported formats and link requirements">
-                ZIP, RAR, 7z and TAR ${icon('info')}
-              </button>
-            </form>
-            <noscript>Enable JavaScript to open an archive.</noscript>
+        <div class="entry">
+          <div class="field-title bar">
+            <label for="source">Direct download link</label>
+            <label for="parts">Download links</label>
+            <span id="part-count" hidden></span>
           </div>
-          <div class="bar lower">
-            ${privacy}
-            <div class="stills" role="group" aria-label="Choose background">
-              ${scenes.map(([name, label], i) => `<button aria-pressed="${!i}" aria-label="${label}" title="${label}" data-scene="${name}"><img alt="" src="/assets/${name}.webp"></button>`).join('')}
-            </div>
+          <div class="field">
+            <input id="source" type="url" placeholder="https://" aria-label="Direct archive link"
+              inputmode="url" autocapitalize="none" spellcheck="false" aria-describedby="feedback">
+            <textarea id="parts" rows="3" placeholder="One link per line, in order" aria-label="Archive part links"
+              autocapitalize="none" spellcheck="false" aria-describedby="part-count feedback" hidden></textarea>
+            <button id="paste" type="button" title="Paste from clipboard" aria-label="Paste from clipboard">${icon('clipboard')} Paste</button>
+            <button id="erase" type="button" class="square" aria-label="Clear links" hidden>${icon('x')}</button>
           </div>
+          <div id="feedback" role="alert"></div>
+          <button id="submit" class="primary" type="submit">
+            <span>Open archive</span>${icon('arrow-right')}${icon('spinner-gap')}
+          </button>
+          <button class="requirements" data-dialog="guide" data-requirements type="button">
+            ${icon('info')} Which links work?
+          </button>
+          <noscript>Enable JavaScript to open an archive.</noscript>
         </div>
-      </section>
-      <section class="shell" id="guide" tabindex="-1">
-        <div><h2>Link &amp; playback help</h2><button id="return">${icon('arrow-up')} Back to the form</button></div>
-        <div>${help}</div>
-      </section>
+      </form>
     </main>`,
     bot,
     true,
@@ -211,7 +199,7 @@ export function library(bot) {
         <div class="fileicon">${icon('file')}</div>
         <div class="fname"><bdi></bdi><small dir="auto"></small></div><div class="size"></div>
         <div class="rowactions">
-          <button class="secondary">${icon('play-fill')}Play</button>
+          <button class="secondary">${icon('play-fill')}${icon('arrow-up')}<span>Play</span></button>
           <a class="square" download>${icon('download-simple')}</a>
         </div>
       </div>

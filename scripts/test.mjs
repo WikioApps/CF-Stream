@@ -120,15 +120,14 @@ function openArchive(request, ...parts) {
   });
 }
 
-test('the opener and archive browser reference packaged backgrounds and icons', () => {
+test('the opener and archive browser use local icons without decorative images', () => {
   const markup = home(true) + library(true) + errorPage('Unavailable', '');
   const sprite = readFileSync('public/icons/ui.svg', 'utf8');
   for (const [, id] of markup.matchAll(/<use href="\/icons\/ui\.svg#([^"]+)"/g))
     assert.ok(sprite.includes(`<symbol id="${id}"`), 'Missing icon ' + id);
-  const images = new Set([...home(false).matchAll(/src="(\/assets\/[^"]+\.webp)"/g)].map((m) => m[1]));
-  assert.equal(images.size, 3);
-  for (const path of images)
-    assert.equal(readFileSync('public' + path).toString('ascii', 8, 12), 'WEBP');
+  assert.doesNotMatch(markup, /<img\b|<picture\b|as="image"/);
+  assert.doesNotMatch(readFileSync('public/assets/style.css', 'utf8'), /url\([^)]*\.(webp|png|jpe?g)/);
+  assert.match(home(false), /data-dialog="guide"/);
 });
 
 test('ZIP padding has a limit, preserves comments and rejects unrelated trailing data', () => {

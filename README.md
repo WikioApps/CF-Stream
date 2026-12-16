@@ -46,11 +46,11 @@ The standard player supports seeking, playback speed, screen fit and local SRT, 
 
 Signed links last up to 12 hours and survive routine deployments. For presigned R2 and S3 links the earliest host deadline takes precedence. Resubmitting a CF Stream link keeps its original expiry. Share links only with people you trust to browse the entire archive.
 
-The Worker keeps source URLs and indexes for up to one day after submission and streams file bytes on demand. The original source must remain available. Recent archives are kept for this tab in session storage. Playback positions, background and theme preferences stay in local storage.
+The Worker keeps source URLs and indexes for up to one day after submission and streams file bytes on demand. The original source must remain available. Recent archives are kept for this tab in session storage. Playback positions and theme preferences stay in local storage.
 
 ## Code map
 
 - `src/index.js` routes web and Telegram requests. `src/access.js` signs links and deduplicates updates.
 - `src/telegram.js` handles chat interactions. `src/webhook.js` handles the Telegram API and registration.
-- `src/web/` contains the page templates. `public/assets/` contains browser code, styles and artwork.
+- `src/web/` contains the page templates. `public/assets/` contains browser code, styles and the favicon.
 - `src/archives/` reads file formats. `src/catalog.js` caches indexes. `src/origin.js` and `src/media.js` handle range requests and transfers.

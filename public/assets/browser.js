@@ -78,7 +78,7 @@ function setupForm() {
     multiple.hidden = !split.checked;
     $('part-count').hidden = !split.checked;
     const count = lines(multiple.value).length;
-    $('part-count').textContent = count + (count === 1 ? ' part' : ' parts') + ' · ' + max + ' maximum';
+    $('part-count').textContent = count + ' of ' + max + ' parts';
     $('paste').hidden = !!activeField().value;
     $('erase').hidden = !$('paste').hidden;
     single.removeAttribute('aria-invalid');
@@ -90,11 +90,12 @@ function setupForm() {
     update();
   }
   function paste(text) {
-    const links = [...new Set(lines(text))];
+    const pasted = lines(text);
+    const links = split.checked ? pasted : [...new Set(pasted)];
     if (links.length > 1) split.checked = true;
     activeField().value = links.join('\n');
     update();
-    activeField().focus();
+    if (!matchMedia('(pointer: coarse)').matches) activeField().focus();
   }
   function explain(message) {
     feedback.textContent = message;
@@ -115,13 +116,13 @@ function setupForm() {
   };
   $('paste').onclick = async () => {
     const target = activeField();
-    target.focus();
     try {
       const text = await navigator.clipboard.readText();
       if (target !== activeField() || target.value) return;
       if (text.trim()) paste(text);
       else explain('Your clipboard is empty.');
     } catch {
+      target.focus();
       explain('Clipboard access is unavailable. Paste directly into the field.');
     }
   };
@@ -190,7 +191,13 @@ document.addEventListener('DOMContentLoaded', () => {
   for (const button of document.querySelectorAll('[data-dialog]')) {
     button.onclick = () => {
       if (button.dataset.dialog === 'recent') showHistory();
-      $(button.dataset.dialog).showModal();
+      const dialog = $(button.dataset.dialog);
+      if (button.hasAttribute('data-requirements')) {
+        const first = dialog.querySelector('details');
+        first.open = true;
+        dialog.scrollTop = 0;
+      }
+      dialog.showModal();
     };
   }
   for (const dialog of document.querySelectorAll('dialog')) {
@@ -208,47 +215,9 @@ document.addEventListener('DOMContentLoaded', () => {
     } catch {}
     showHistory();
   };
-  if ($('open')) {
-    setupForm();
-    setupHome();
-  }
+  if ($('open')) setupForm();
   if ($('filelist')) setupArchive();
 });
-
-function setupHome() {
-  const images = document.querySelectorAll('.landscape img');
-  const stills = [...document.querySelectorAll('.stills button')];
-  const reduced = matchMedia('(prefers-reduced-motion: reduce)');
-  function choose(button) {
-    stills.forEach((item, index) => {
-      const selected = item === button;
-      images[index].classList.toggle('chosen', selected);
-      item.setAttribute('aria-pressed', String(selected));
-    });
-    try {
-      localStorage.setItem('cfstream:scene', button.dataset.scene);
-    } catch {}
-  }
-  for (const button of stills) button.onclick = () => choose(button);
-  try {
-    const saved = localStorage.getItem('cfstream:scene');
-    const button = stills.find((item) => item.dataset.scene === saved);
-    if (button) choose(button);
-  } catch {}
-
-  function show(target, block) {
-    target.focus({ preventScroll: true });
-    target.scrollIntoView({ block, behavior: reduced.matches ? 'instant' : 'smooth' });
-  }
-  for (const button of document.querySelectorAll('[data-help]')) {
-    button.onclick = () => {
-      const first = $('guide').querySelector('details');
-      if (button.dataset.help === 'formats') first.open = true;
-      show($('guide'), 'start');
-    };
-  }
-  $('return').onclick = () => show($('split').checked ? $('parts') : $('source'), 'center');
-}
 
 // Read the destination of a Markdown link. Avoid re-encoding signed query strings.
 function pastedLink(line) {
@@ -256,7 +225,6 @@ function pastedLink(line) {
   const url = /^\[.*?\]\((https?:\/\/\S+)\)$/i.exec(text)?.[1] || text;
   return url.replace(/\\&(?=[\w.-]+=)/g, '&');
 }
-
 
 function setupArchive() {
   const query = new URLSearchParams(location.search);
@@ -269,6 +237,8 @@ function setupArchive() {
     return path + '?' + p;
   };
   const leaf = (name) => name.split(/[\\/]/).pop() || name;
+  const episodeCode = /(?:^|[^a-z0-9])s(\d{1,3})[ ._-]*e(\d{1,3})(?!\d)/i;
+  const readableTitle = (name) => name.replace(/\.[^.]+$/, '').replace(/[._]+/g, ' ').trim() || name;
   const download = (name) => fileUrl('/download/' + encodeURIComponent(leaf(name)), name);
   const playable = (name) => /\.(mp4|m4v|mkv|webm|mov|ogv)$/i.test(name);
   const byteSize = (n) => {
@@ -319,6 +289,24 @@ function setupArchive() {
     if (/\.(zip|tar|rar|7z)$/i.test(name)) return 'file-archive';
     return 'file';
   }
+  function showPlayer() {
+    $('watch').scrollIntoView({ block: 'start', behavior: 'instant' });
+    $('close').focus({ preventScroll: true });
+  }
+  function markCurrent() {
+    const rows = $('filelist').children;
+    const selected = rows[files.findIndex((file) => file.name === active)];
+    const previous = $('filelist').querySelector('[aria-current]');
+    for (const row of new Set([previous, selected])) {
+      const button = row?.querySelector('button');
+      if (!button) continue;
+      if (row === selected) row.setAttribute('aria-current', 'true');
+      else row.removeAttribute('aria-current');
+      button.querySelector('span').textContent = row === selected ? 'Player' : 'Play';
+      const action = row === selected ? 'Show player for ' : 'Play ';
+      button.setAttribute('aria-label', action + button.dataset.name);
+    }
+  }
   function row(file) {
     const r = $('row').content.firstElementChild.cloneNode(true);
     const type = fileIcon(file.name);
@@ -326,13 +314,36 @@ function setupArchive() {
     thumbnail.dataset.type = type;
     thumbnail.querySelector('use').setAttribute('href', '/icons/ui.svg#' + type);
     const name = leaf(file.name);
-    r.querySelector('bdi').textContent = name;
-    r.querySelector('small').textContent = file.name.slice(0, -name.length);
+    const episode = type === 'file-video' && episodeCode.exec(name);
+    const parent = file.name.slice(0, -name.length);
+    const title = r.querySelector('bdi');
+    const folder = r.querySelector('small');
+    title.textContent = name;
+    folder.textContent = parent;
+    if (file.name.length > 52) {
+      const details = document.createElement('details');
+      const summary = document.createElement('summary');
+      details.className = 'fname';
+      summary.title = file.name;
+      r.querySelector('.fname').replaceWith(details);
+      // Keep the exact path available even when a long episode title wraps.
+      const caption = document.createElement('bdi');
+      caption.textContent = episode ? readableTitle(name) : name;
+      summary.append(caption);
+      details.append(summary, folder);
+      if (episode) folder.textContent = file.name;
+    }
     r.querySelector('.size').textContent = byteSize(file.size);
     const play = r.querySelector('button');
     if (type === 'file-video' && file.size) {
+      if (episode) {
+        thumbnail.classList.add('episode');
+        thumbnail.textContent = 'S' + episode[1] + '\nE' + episode[2];
+        thumbnail.setAttribute('aria-hidden', 'true');
+      }
       play.setAttribute('aria-label', 'Play ' + file.name);
-      play.onclick = () => select(file.name);
+      play.dataset.name = file.name;
+      play.onclick = () => (active === file.name ? showPlayer() : select(file.name));
     } else play.remove();
     const a = r.querySelector('a');
     a.href = download(file.name);
@@ -387,6 +398,7 @@ function setupArchive() {
         group.append(row(file));
       }
       $('filelist').append(group);
+      if (active) markCurrent();
       next = data.next;
       $('more').hidden = next === null;
       const messages = [];
@@ -515,10 +527,13 @@ function setupArchive() {
       $('delay').textContent = '0.0 s';
     }
     active = name;
+    markCurrent();
     extended = compat;
     const resume = at ?? position();
     $('watch').hidden = false;
-    $('filmname').textContent = leaf(name);
+    const filename = leaf(name);
+    $('filmname').textContent = episodeCode.test(filename) ? readableTitle(filename) : filename;
+    $('filmname').title = filename;
     $('savedl').href = download(name);
     $('savedl').download = leaf(name);
     $('external').href = openExternal(name);
@@ -526,8 +541,7 @@ function setupArchive() {
     $('options').hidden = extended;
     $('resume').hidden = true;
     $('playerstatus').textContent = extended ? 'Loading the compatibility player…' : '';
-    $('watch').scrollIntoView({ block: 'start', behavior: 'instant' });
-    $('close').focus({ preventScroll: true });
+    showPlayer();
     if (extended) {
       try {
         await loadEngine();
@@ -627,10 +641,12 @@ function setupArchive() {
     ++loadId;
     if (!media?.ended && media?.currentTime) save(media.currentTime);
     teardown();
+    const trigger = $('filelist').querySelector('[aria-current] button');
     active = '';
+    markCurrent();
     $('watch').hidden = true;
     if (requested) history.replaceState(null, '', '/archive?' + params);
-    $('find').focus();
+    (trigger || $('share')).focus();
   };
   $('fit').onchange = () => {
     if (media) media.style.objectFit = $('fit').value;
