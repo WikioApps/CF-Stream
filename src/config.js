@@ -3,7 +3,7 @@ export const CACHE_DAYS = 28;
 export const LINK_HOURS = 12;
 export const MAX_LINKS = 10;
 export const PAGE_SIZE = 60;
-export const botToken = (env) => env.TELEGRAM_TOKEN || env.BOT_TOKEN;
+export const botToken = (env) => env.TELEGRAM_TOKEN?.trim() || env.BOT_TOKEN?.trim();
 export const owners = (env) =>
   String(env.OWNER_IDS || env.ALLOWED_IDS || '')
     .split(',')

@@ -1,8 +1,9 @@
 import { ArchiveRoom } from './catalog.js';
 import { BotDesk, checkTicket } from './access.js';
-import { desk, room, release } from './config.js';
+import { botToken, desk, room, release } from './config.js';
 import { webhook } from './telegram.js';
 import { botName } from './bot-api.js';
+import { syncWebhook, webhookDesk } from './webhook.js';
 import { serve, playlist } from './media.js';
 import { Problem, publicIssue } from './util.js';
 import { home, library, errorPage, mark } from './web/pages.js';
@@ -42,14 +43,33 @@ function fromResult(data) {
 async function route(req, env, ctx, url) {
   const path = url.pathname,
     p = url.searchParams;
-  if (path === '/telegram' && req.method === 'POST') return webhook(req, env, ctx);
-  if (!['HEAD', 'GET'].includes(req.method) || path === '/telegram')
+  if (path === '/telegram') {
+    if (!env.WEBHOOK_ORIGIN || url.origin !== env.WEBHOOK_ORIGIN)
+      return new Response(null, { status: 404, headers: privateHeaders });
+    if (req.method === 'HEAD')
+      return new Response(null, {
+        status: 204, headers: { ...privateHeaders, 'CF-Stream-Version': release(env) },
+      });
+    if (req.method === 'GET') {
+      const status = botToken(env) ? await webhookDesk(env).webhookStatus() : 'waiting_for_token';
+      return json(req, { status });
+    }
+    if (req.method === 'POST') return webhook(req, env, ctx);
+    return new Response(null, { status: 405, headers: { Allow: 'GET, HEAD, POST' } });
+  }
+  if (!['HEAD', 'GET'].includes(req.method))
     return new Response(null, {
       status: 405,
-      headers: { Allow: path === '/telegram' ? 'POST' : 'GET, HEAD' },
+      headers: { Allow: 'GET, HEAD' },
     });
-  if (path === '/' && !p.has('sig') && !p.has('p') && !p.has('k')) return page(req, home, 200, true);
+  if (path === '/' && !p.has('sig') && !p.has('p') && !p.has('k'))
+    return page(req, home(Boolean(botToken(env))));
   if (path === '/connect') {
+    if (!botToken(env))
+      return page(req, errorPage('Explore the sample archive',
+        'You can play the sample video and download its files while Telegram is being set up.', true));
+    if (url.origin === env.WEBHOOK_ORIGIN)
+      ctx.waitUntil(syncWebhook(env).catch(() => console.warn('webhook_sync_unavailable')));
     let username;
     try {
       username = await botName(env);
@@ -127,6 +147,9 @@ async function route(req, env, ctx, url) {
   }
 }
 export default {
+  async scheduled(_event, env) {
+    await syncWebhook(env);
+  },
   async fetch(req, env, ctx) {
     const url = new URL(req.url);
     try {

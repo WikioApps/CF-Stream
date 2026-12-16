@@ -12,7 +12,16 @@ const layout = (title, content, client = false) =>
       '<!-- SCRIPT -->',
       client ? '<script type="module" src="/assets/browser.js"></script>' : '',
     );
-export const home = layout('CF Stream | Open an archive', homeView);
+export function home(hasBot) {
+  return layout('CF Stream | Open an archive', homeView
+    .replace('__INTRO__', hasBot
+      ? 'Stream a video or download just the file you need. Start with an archive link in Telegram.'
+      : 'Open the sample archive to watch a short film or download an individual file.')
+    .replace('__PRIMARY_URL__', hasBot ? '/connect' : '/demo')
+    .replace('__PRIMARY__', hasBot ? 'Open Telegram bot' : 'Open sample archive')
+    .replace('__SECONDARY_URL__', hasBot ? '/demo' : '#how')
+    .replace('__SECONDARY__', hasBot ? 'Try the demo' : 'How it works'));
+}
 export function library(demo = false) {
   return layout(
     (demo ? 'Field notes' : 'Archive') + ' | CF Stream',

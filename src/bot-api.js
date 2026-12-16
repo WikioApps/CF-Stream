@@ -71,7 +71,7 @@ export async function notifyOwners(env, id, name) {
 let who;
 export async function botName(env) {
   if (env.BOT_USERNAME && /^[a-z0-9_]{5,32}$/i.test(env.BOT_USERNAME)) return env.BOT_USERNAME;
-  if (who?.key === botToken(env) && who.until > Date.now()) return who.name;
+  if (who && who.key === botToken(env) && who.until > Date.now()) return who.name;
   const me = await telegram(env, 'getMe', {});
   who = { key: botToken(env), name: me.username, until: Date.now() + 86400000 };
   return who.name;

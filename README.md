@@ -25,20 +25,32 @@ Choose **Play** beside a video. The standard player supports seeking, playback s
 
 Use Node.js 24.22 or newer in the 24.x series and a Cloudflare account. The project runs on Workers Free within the plan limits. Cloudflare creates the two SQLite-backed Durable Object namespaces when you deploy.
 
-1. Clone the repository and run `npm ci`. Change the Worker name in `cloudflare.config.ts` if needed.
-2. Create a private `.dev.vars` file with the settings below. The repository ignores this file.
-3. Run `npx cf auth login`, then `npm run deploy -- --secrets-file .dev.vars`. Cloudflare prints the public Worker address.
-4. Run `npm run webhook -- https://your-worker.workers.dev` with that address. The command registers the three update types, preserves pending updates and checks Telegram’s reply.
-5. Send `/id` to the bot, then open `/start`. An owner can run `/menu` to refresh the Telegram command menu.
+### Deploy the website
 
-| Secret           | Value                                                                                                        |
-| ---------------- | ------------------------------------------------------------------------------------------------------------ |
-| `TELEGRAM_TOKEN` | Bot token from BotFather                                                                                     |
-| `OWNER_IDS`      | Your numeric Telegram user ID. Separate multiple IDs with commas.                                            |
-| `SECRET`         | A long random string of letters and digits. The Worker uses it to verify the webhook and sign archive links. |
-| `DUMP_CHAT_ID`   | Optional group or channel for one activity summary per request                                               |
+1. Connect this repository to your Worker in Cloudflare. Set the build command to `npm run build` and the production deploy command to `npx cf deploy --prebuilt`. Turn on the Worker's public address under **Settings → Domains & Routes**.
+2. The homepage, sample video and sample downloads work immediately, including on a fresh installation with no Telegram settings. For a fork, set `name` and `productionOrigin` in `cloudflare.config.ts` to your own Worker name and public HTTPS address before connecting a bot. This repository already points to `https://cf-stream.richapis.workers.dev`.
+3. For a local deployment, run `npm ci`, `npx cf auth login` and `npm run deploy`. Use `npm run dev` for a local preview.
 
-For local development, run `npm run dev`. For GitHub deployments, use `npm run build` as the build command and `npx cf deploy --prebuilt` as the deploy command. Keep the three required secrets in the Worker's **Settings → Variables and Secrets**. Register the webhook once per bot address or secret change.
+### Connect Telegram when you are ready
+
+Open the Worker's **Settings → Variables and Secrets**. Add `TELEGRAM_TOKEN` as a **Secret** using your BotFather token, then save and deploy the change. Existing Worker secrets are picked up automatically. The build does not need a copy of them.
+
+| Setting | When to add it |
+| --- | --- |
+| `TELEGRAM_TOKEN` | Connects the bot. `BOT_TOKEN` also works. |
+| `OWNER_IDS` | Enables private archive requests and owner commands. Send `/id` to the bot to find your ID. Separate multiple IDs with commas. `ALLOWED_IDS` also works. |
+| `SECRET` | Optional. Keep your existing secret if you have one. Otherwise the Worker derives the webhook secret from the bot token and uses a separate key for archive links. |
+| `DUMP_CHAT_ID` | Optional group or channel for one activity summary per request. |
+
+On each live release, a five-minute Cloudflare Cron Trigger checks the production address and registers `/telegram`. Opening **Telegram bot** on the live website also starts the check. New cron schedules can take up to 15 minutes to reach Cloudflare's network. Pending Telegram messages are preserved. Once registered, the Worker checks the webhook again the next day. Preview builds skip registration.
+
+Open `/telegram` in your browser to see the status. `waiting_for_token` means the website is ready for a bot token. `registered` means Telegram confirmed the webhook for this release. `retrying` means the Worker will try again automatically.
+
+If this token already delivers messages to another address, the Worker leaves that bot connection alone. To move it intentionally, run `npm run webhook -- https://your-worker.workers.dev` on a machine with `TELEGRAM_TOKEN` and the same optional `SECRET` as the Worker. For normal deployments the Worker registers the webhook itself.
+
+### If an existing Worker reports a deployment conflict
+
+A successful build creates the bundle. An upload stopped by Cloudflare’s conflict check leaves production on its previous version. For a Worker last edited through the Dashboard or script API, use a signed-in terminal for the first deployment from this repository. Run `npm ci`, `npx cf auth login`, `npm run build` and `npx cf deploy --prebuilt`. Review the proposed replacement for your Worker and confirm it when the account, code and settings match. Future Git deployments can use the standard production deploy command above.
 
 ## Access and cache
 

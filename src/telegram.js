@@ -4,6 +4,7 @@ import { ticket } from './access.js';
 import { botToken, desk, MAX_LINKS, owners, room } from './config.js';
 import { nameFromUrl } from './archives/parts.js';
 import { enc, html, leaf, Problem, sourceUrl } from './util.js';
+import { webhookSecret } from './webhook.js';
 
 function messageLinks(msg) {
   if (!msg) return [];
@@ -120,6 +121,7 @@ async function processUpdate(env, ctx, store, update, base) {
   }
   const member = update.my_chat_member;
   if (member) {
+    if (!owners(env).length) return;
     if (
       !['group', 'supergroup'].includes(member.chat?.type) ||
       !['member', 'administrator'].includes(member.new_chat_member?.status) ||
@@ -160,6 +162,12 @@ async function processUpdate(env, ctx, store, update, base) {
         '</code>' +
         (group ? '\nGroup · <code>' + gid + '</code>' : ''),
     );
+    return;
+  }
+  if (!owners(env).length) {
+    if (!group) await reply(
+      'Archive access is waiting for an owner to be configured. Your Telegram ID is <code>' +
+      uid + '</code>.', [[webButton('Explore the sample', base + '/demo')]]);
     return;
   }
   if (group && msg.sender_chat) {
@@ -249,17 +257,17 @@ async function processUpdate(env, ctx, store, update, base) {
 }
 
 export async function webhook(req, env, ctx) {
+  if (!botToken(env)) return new Response('Telegram is not configured.', { status: 503 });
   const provided = req.headers.get('X-Telegram-Bot-Api-Secret-Token');
   if (
     !provided ||
-    !env.SECRET ||
+    provided.length > 256 ||
     !crypto.subtle.timingSafeEqual(
       await crypto.subtle.digest('SHA-256', enc.encode(provided)),
-      await crypto.subtle.digest('SHA-256', enc.encode(env.SECRET)),
+      await crypto.subtle.digest('SHA-256', enc.encode(await webhookSecret(env))),
     )
   )
     return new Response('Forbidden', { status: 403 });
-  if (!botToken(env)) return new Response('Bot token is missing', { status: 503 });
   let update;
   try {
     update = await req.json();

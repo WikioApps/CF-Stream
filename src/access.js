@@ -1,6 +1,7 @@
 import { DurableObject } from 'cloudflare:workers';
 import { botToken, owners, CACHE_DAYS, DAY, LINK_HOURS, MAX_LINKS, release } from './config.js';
 import { enc, hex, Problem } from './util.js';
+import { reconcileWebhook } from './webhook.js';
 
 export class BotDesk extends DurableObject {
   constructor(ctx, env) {
@@ -23,6 +24,13 @@ export class BotDesk extends DurableObject {
   }
   set(name, value) {
     this.sql.exec('INSERT OR REPLACE INTO setting VALUES(?,?)', name, value);
+  }
+  syncWebhook() {
+    return reconcileWebhook(this.env, this);
+  }
+  webhookStatus() {
+    const state = JSON.parse(this.value('webhook') || '{}');
+    return state.version === release(this.env) ? state.status : 'pending';
   }
   profile(id) {
     return (
@@ -174,9 +182,9 @@ export class BotDesk extends DurableObject {
 
 let secretKey, keyMaterial;
 function key(env) {
-  if (!env.SECRET || !botToken(env))
+  if (!botToken(env))
     throw new Problem(503, 'The bot is still being configured. Please contact the owner.');
-  const material = env.SECRET + '\n' + botToken(env);
+  const material = (env.SECRET || 'cf-stream/archive/v1') + '\n' + botToken(env);
   if (material !== keyMaterial) {
     keyMaterial = material;
     secretKey = crypto.subtle.importKey(
